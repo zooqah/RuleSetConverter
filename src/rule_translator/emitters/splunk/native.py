@@ -2,25 +2,37 @@
 
 Used as a fallback when pySigma's Splunk backend cannot convert a
 correlation rule, and as the primary path for Wazuh constructs that do
-not round-trip through Sigma (e.g. ``different_srcip``).
+not round-trip through Sigma (``different_srcip`` / ``different_url``
+become ``VALUE_COUNT`` correlations in the IR and emit real SPL here).
 
-Design choices — correlation window semantics:
+Window modes
+------------
 
-- ``streamstats time_window=…`` gives a **sliding** window (Wazuh's
-  actual semantics). We prefer it when available because fidelity is
-  EXACT-ish.
-- ``bin _time span=…`` + ``stats`` gives a **tumbling** window: the
-  same N events landing on different sides of a boundary silently miss.
-  We fall back to this only when a sliding window would be too expensive
-  (e.g. very large timeframes) and mark the result APPROXIMATE with the
-  reason recorded in notes.
+``window_mode="sliding"`` (default) uses ``streamstats time_window=…``,
+which is a true sliding window and matches Wazuh's runtime semantics
+closely enough to be labelled EXACT.
 
-For Phase 1 we only emit sliding-window SPL; tumbling is noted in the
-report (for Phase 3 we'll let the user opt in).
+``window_mode="tumbling"`` uses ``bin _time span=…`` + ``stats``. This
+is cheaper at scale but is a tumbling window: N events landing on
+different sides of a boundary silently miss. Results are labelled
+APPROXIMATE with the drift explicitly recorded in ``notes``.
+
+Temporal-ordered
+----------------
+
+``CorrelationType.TEMPORAL_ORDERED`` (Sigma 2.x) requires the
+referenced rules to fire in order. Because the emitter only sees one
+rule at a time, callers (or tests) must pass a mapping from referenced
+rule name → SPL predicate to the constructor via
+``related_predicates``. Without that mapping, temporal_ordered rules
+emit UNSUPPORTED. The Wazuh parser does not currently produce
+temporal_ordered, so this path becomes live when the Sigma parser
+lands in Phase 4.
 """
 from __future__ import annotations
 
 import re
+from typing import ClassVar, Literal
 
 from rule_translator.emitters.base import BaseEmitter
 from rule_translator.ir import (
@@ -34,12 +46,11 @@ from rule_translator.ir import (
     Selection,
 )
 
-# Fields that should not be quoted (Splunk numeric/boolean-ish).
-_UNQUOTED_FIELDS = {"_time"}
+WindowMode = Literal["sliding", "tumbling"]
+_WHERE_OP = {"gt": ">", "gte": ">=", "lt": "<", "lte": "<=", "eq": "=="}
 
 
 def _quote(value: object) -> str:
-    """Quote a value for inline SPL use."""
     if isinstance(value, bool):
         return "true" if value else "false"
     if isinstance(value, (int, float)):
@@ -49,16 +60,10 @@ def _quote(value: object) -> str:
 
 
 def _match_to_spl(m: FieldMatch) -> str:
-    """Render a single FieldMatch as an SPL search fragment."""
     terms: list[str] = []
     mods = set(m.modifiers)
     for v in m.values:
         if Modifier.RE in mods:
-            # Splunk regex: field=... | regex field="pat"
-            # Inline form: use `match()` eval, but for search-time we prefer
-            # the `regex` command. For now emit search filter with wildcards
-            # stripped and append a regex comment. Full regex support will
-            # move into Phase 3.
             terms.append(f'{m.field}=* `# regex: {v}`')
         elif Modifier.CIDR in mods:
             terms.append(f"{m.field}={_quote(v)}")
@@ -85,28 +90,17 @@ def _match_to_spl(m: FieldMatch) -> str:
 
 
 def _selection_to_spl(selection: Selection) -> str:
-    """AND of matches."""
     return " ".join(_match_to_spl(m) for m in selection.matches)
 
 
 def _condition_to_spl(detection_condition: str, selections: dict[str, Selection]) -> str:
-    """Render a Sigma-style condition string against our selections.
-
-    Phase 1 handles simple conjunctions: `a and b`, `a and not b`, `a or b`,
-    and single selection. Complex Sigma expressions (one of selection_*, etc.)
-    are not expanded — emitters will note this.
-    """
     cond = detection_condition.strip()
-    # Simple single selection
     if cond in selections:
         return _selection_to_spl(selections[cond])
 
-    # Tokenize very simply: split on spaces, recognize and/or/not/(/).
     tokens = re.findall(r"\(|\)|\bnot\b|\band\b|\bor\b|[A-Za-z0-9_\*]+", cond)
     parts: list[str] = []
-    i = 0
-    while i < len(tokens):
-        tok = tokens[i]
+    for tok in tokens:
         low = tok.lower()
         if low == "and":
             parts.append("AND")
@@ -117,22 +111,24 @@ def _condition_to_spl(detection_condition: str, selections: dict[str, Selection]
         elif tok in selections:
             parts.append(f"({_selection_to_spl(selections[tok])})")
         else:
-            # Unknown selection reference — fall back to literal; caller
-            # handles this via notes/fidelity.
             parts.append(tok)
-        i += 1
     return " ".join(parts)
 
 
 class SplunkNativeEmitter(BaseEmitter):
-    name = "splunk-native"
-    output_format = "spl"
-    file_extension = ".spl"
+    name: ClassVar[str] = "splunk-native"
+    output_format: ClassVar[str] = "spl"
+    file_extension: ClassVar[str] = ".spl"
+
+    def __init__(
+        self,
+        window_mode: WindowMode = "sliding",
+        related_predicates: dict[str, str] | None = None,
+    ) -> None:
+        self._window_mode: WindowMode = window_mode
+        self._related: dict[str, str] = dict(related_predicates or {})
 
     def emit(self, rule: Rule) -> EmitResult:
-        notes: list[str] = []
-        unmapped: list[str] = []
-
         base_search = _condition_to_spl(rule.detection.condition, rule.detection.selections)
 
         if rule.correlation is None:
@@ -142,13 +138,11 @@ class SplunkNativeEmitter(BaseEmitter):
                 target_format="splunk",
                 output=base_search,
                 fidelity=Fidelity.EXACT,
-                notes=notes,
-                unmapped_fields=unmapped,
+                notes=[],
+                unmapped_fields=[],
             )
 
-        corr = rule.correlation
-        spl, fidelity, extra_notes = self._correlation_to_spl(rule, corr, base_search)
-        notes.extend(extra_notes)
+        spl, fidelity, notes = self._correlation_to_spl(rule, rule.correlation, base_search)
         return EmitResult(
             rule_id=rule.id,
             source_format=rule.source_format,
@@ -156,9 +150,10 @@ class SplunkNativeEmitter(BaseEmitter):
             output=spl,
             fidelity=fidelity,
             notes=notes,
-            unmapped_fields=unmapped,
+            unmapped_fields=[],
         )
 
+    # ------------------------------------------------------------------
     def _correlation_to_spl(
         self,
         rule: Rule,
@@ -169,60 +164,180 @@ class SplunkNativeEmitter(BaseEmitter):
         window_s = int(corr.timeframe.total_seconds())
 
         if corr.type == CorrelationType.EVENT_COUNT:
-            threshold = corr.condition_count or 1
-            op = corr.condition_op or "gte"
-            where_op = {"gt": ">", "gte": ">=", "lt": "<", "lte": "<=", "eq": "=="}.get(op, ">=")
-            group_by = corr.group_by or []
-            by_clause = f" by {', '.join(group_by)}" if group_by else ""
-            spl = (
-                f"{base_search}\n"
-                f"| streamstats count as _rt_count time_window={window_s}s{by_clause}\n"
-                f"| where _rt_count {where_op} {threshold}"
-            )
-            notes.append(
-                f"event_count via streamstats time_window={window_s}s "
-                f"(sliding window, EXACT-ish semantics)"
-            )
-            return spl, Fidelity.EXACT, notes
-
+            return self._emit_event_count(corr, base_search, window_s, notes)
         if corr.type == CorrelationType.VALUE_COUNT:
-            field = corr.condition_field
-            threshold = corr.condition_count or 1
-            op = corr.condition_op or "gte"
-            where_op = {"gt": ">", "gte": ">=", "lt": "<", "lte": "<=", "eq": "=="}.get(op, ">=")
-            group_by = corr.group_by or []
-            by_clause = f" by {', '.join(group_by)}" if group_by else ""
-            if field is None:
-                notes.append("value_count missing condition_field; cannot emit SPL")
-                return "", Fidelity.UNSUPPORTED, notes
-            spl = (
-                f"{base_search}\n"
-                f"| streamstats dc({field}) as _rt_dc time_window={window_s}s{by_clause}\n"
-                f"| where _rt_dc {where_op} {threshold}"
-            )
-            notes.append(
-                f"value_count via streamstats dc({field}) time_window={window_s}s "
-                f"(sliding window)"
-            )
-            return spl, Fidelity.EXACT, notes
-
+            return self._emit_value_count(corr, base_search, window_s, notes)
         if corr.type == CorrelationType.TEMPORAL:
-            group_by = corr.group_by or []
-            by_clause = f" by {', '.join(group_by)}" if group_by else ""
-            spl = (
-                f"{base_search}\n"
-                f"| streamstats count as _rt_count time_window={window_s}s{by_clause}\n"
-                f"| where _rt_count >= 1"
-            )
-            notes.append(
-                f"temporal correlation flattened to a single-rule streamstats window "
-                f"of {window_s}s; multi-rule temporal joins are APPROXIMATE in Phase 1"
-            )
-            return spl, Fidelity.APPROXIMATE, notes
-
+            return self._emit_temporal(corr, base_search, window_s, notes)
         if corr.type == CorrelationType.TEMPORAL_ORDERED:
-            notes.append("temporal_ordered correlation is not yet supported by native SPL emitter")
-            return "", Fidelity.UNSUPPORTED, notes
+            return self._emit_temporal_ordered(rule, corr, base_search, window_s, notes)
 
         notes.append(f"unknown correlation type: {corr.type}")
         return "", Fidelity.UNSUPPORTED, notes
+
+    # ------------------------------------------------------------------
+    # Event / value count
+    # ------------------------------------------------------------------
+    def _emit_event_count(
+        self,
+        corr: Correlation,
+        base_search: str,
+        window_s: int,
+        notes: list[str],
+    ) -> tuple[str, Fidelity, list[str]]:
+        threshold = corr.condition_count or 1
+        where_op = _WHERE_OP.get(corr.condition_op or "gte", ">=")
+        group_by = corr.group_by or []
+        by_clause = f" by {', '.join(group_by)}" if group_by else ""
+
+        if self._window_mode == "tumbling":
+            spl = (
+                f"{base_search}\n"
+                f"| bin _time span={window_s}s\n"
+                f"| stats count as _rt_count by _time{', ' + ', '.join(group_by) if group_by else ''}\n"
+                f"| where _rt_count {where_op} {threshold}"
+            )
+            notes.append(
+                f"event_count via tumbling bin+stats span={window_s}s — "
+                "events on different sides of a boundary are NOT counted together; "
+                "APPROXIMATE drift vs Wazuh's sliding behaviour."
+            )
+            return spl, Fidelity.APPROXIMATE, notes
+
+        spl = (
+            f"{base_search}\n"
+            f"| streamstats count as _rt_count time_window={window_s}s{by_clause}\n"
+            f"| where _rt_count {where_op} {threshold}"
+        )
+        notes.append(f"event_count via streamstats time_window={window_s}s (sliding, EXACT)")
+        return spl, Fidelity.EXACT, notes
+
+    def _emit_value_count(
+        self,
+        corr: Correlation,
+        base_search: str,
+        window_s: int,
+        notes: list[str],
+    ) -> tuple[str, Fidelity, list[str]]:
+        field = corr.condition_field
+        if field is None:
+            notes.append("value_count missing condition_field; cannot emit SPL")
+            return "", Fidelity.UNSUPPORTED, notes
+        threshold = corr.condition_count or 1
+        where_op = _WHERE_OP.get(corr.condition_op or "gte", ">=")
+        group_by = corr.group_by or []
+        by_clause = f" by {', '.join(group_by)}" if group_by else ""
+
+        if self._window_mode == "tumbling":
+            spl = (
+                f"{base_search}\n"
+                f"| bin _time span={window_s}s\n"
+                f"| stats dc({field}) as _rt_dc by _time{', ' + ', '.join(group_by) if group_by else ''}\n"
+                f"| where _rt_dc {where_op} {threshold}"
+            )
+            notes.append(
+                f"value_count via tumbling bin+stats span={window_s}s on dc({field}); "
+                "distinct-count may miss cross-boundary duplicates — APPROXIMATE."
+            )
+            return spl, Fidelity.APPROXIMATE, notes
+
+        spl = (
+            f"{base_search}\n"
+            f"| streamstats dc({field}) as _rt_dc time_window={window_s}s{by_clause}\n"
+            f"| where _rt_dc {where_op} {threshold}"
+        )
+        notes.append(
+            f"value_count via streamstats dc({field}) time_window={window_s}s (sliding)"
+        )
+        return spl, Fidelity.EXACT, notes
+
+    # ------------------------------------------------------------------
+    # Temporal / temporal_ordered
+    # ------------------------------------------------------------------
+    def _emit_temporal(
+        self,
+        corr: Correlation,
+        base_search: str,
+        window_s: int,
+        notes: list[str],
+    ) -> tuple[str, Fidelity, list[str]]:
+        group_by = corr.group_by or []
+        by_clause = f" by {', '.join(group_by)}" if group_by else ""
+        spl = (
+            f"{base_search}\n"
+            f"| streamstats count as _rt_count time_window={window_s}s{by_clause}\n"
+            f"| where _rt_count >= 1"
+        )
+        notes.append(
+            f"temporal correlation flattened to a single-rule streamstats window "
+            f"of {window_s}s; multi-rule unordered temporal joins require Phase 4 "
+            "Rule-collection access."
+        )
+        return spl, Fidelity.APPROXIMATE, notes
+
+    def _emit_temporal_ordered(
+        self,
+        rule: Rule,
+        corr: Correlation,
+        base_search: str,
+        window_s: int,
+        notes: list[str],
+    ) -> tuple[str, Fidelity, list[str]]:
+        # Resolve each referenced rule name to an SPL predicate.
+        # The current rule's own base_search is the final step (last ref);
+        # earlier refs must be present in ``self._related``.
+        refs = corr.rules or []
+        if not refs:
+            notes.append("temporal_ordered with no rules[] references; nothing to order")
+            return "", Fidelity.UNSUPPORTED, notes
+
+        resolved: list[tuple[str, str]] = []  # (step_label, predicate)
+        for idx, ref in enumerate(refs, start=1):
+            key = ref.name or ref.source_id or f"step{idx}"
+            if ref.name is not None and ref.name in self._related:
+                pred = self._related[ref.name]
+            elif idx == len(refs):
+                # Final step defaults to the current rule's own search.
+                pred = base_search
+            else:
+                notes.append(
+                    f"temporal_ordered: no predicate available for {key!r}; "
+                    "pass related_predicates to SplunkNativeEmitter to resolve."
+                )
+                return "", Fidelity.UNSUPPORTED, notes
+            resolved.append((f"step{idx}", pred))
+
+        group_by = corr.group_by or []
+        by_clause = f" by {', '.join(group_by)}" if group_by else ""
+
+        # Union of all step predicates.
+        union = " OR ".join(f"({pred})" for _, pred in resolved)
+        # eval case() statement tagging each event with its step number.
+        case_parts = ", ".join(f"({pred}), {idx + 1}" for idx, (_, pred) in enumerate(resolved))
+        # Cascading streamstats: for each intermediate step i, count how
+        # many step-i events have been seen in the preceding window;
+        # final predicate requires _rt_seen_i >= 1 for every i < last.
+        preceding_counts = [
+            f"| streamstats count(eval(_rt_step={i + 1})) as _rt_seen_{i + 1} "
+            f"time_window={window_s}s{by_clause}"
+            for i in range(len(resolved) - 1)
+        ]
+        preceding_checks = " AND ".join(
+            f"_rt_seen_{i + 1} >= 1" for i in range(len(resolved) - 1)
+        )
+        final_step = len(resolved)
+
+        spl_lines = [
+            union,
+            f"| eval _rt_step=case({case_parts})",
+            "| sort 0 _time",
+            *preceding_counts,
+            f"| where _rt_step={final_step}"
+            + (f" AND {preceding_checks}" if preceding_checks else ""),
+        ]
+        spl = "\n".join(spl_lines)
+        notes.append(
+            f"temporal_ordered via cascading streamstats over {len(resolved)} steps, "
+            f"window={window_s}s (sliding, EXACT)"
+        )
+        return spl, Fidelity.EXACT, notes

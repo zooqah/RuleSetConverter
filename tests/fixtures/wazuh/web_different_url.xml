@@ -1,0 +1,22 @@
+<!--
+  Synthetic Wazuh rule exercising different_url + frequency.
+  Semantics: same src_ip hits ≥10 distinct URLs within 60s → scanner.
+  Should parse to IR VALUE_COUNT correlation (condition_field=url).
+-->
+<group name="web,apache,attack,">
+  <rule id="99300" level="4">
+    <decoded_as>web-accesslog</decoded_as>
+    <match>GET /</match>
+    <description>apache: GET request</description>
+  </rule>
+
+  <rule id="99301" level="10" frequency="10" timeframe="60">
+    <if_matched_sid>99300</if_matched_sid>
+    <same_source_ip />
+    <different_url />
+    <description>apache: possible URL scan (10 distinct URLs/60s/same src)</description>
+    <mitre>
+      <id>t1595.003</id>
+    </mitre>
+  </rule>
+</group>

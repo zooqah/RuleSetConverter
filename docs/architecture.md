@@ -51,8 +51,24 @@ selection, which matches Wazuh's runtime behavior.
 
 For sliding windows in Splunk we use `streamstats time_window=…`, which
 is EXACT-ish. Tumbling windows (`bin _time span=… | stats`) silently
-miss cross-boundary events and are only used as an opt-in fallback; the
-report flags them APPROXIMATE with the reason.
+miss cross-boundary events and are only used as an opt-in fallback
+(`SplunkNativeEmitter(window_mode="tumbling")`); the report flags them
+APPROXIMATE with the reason.
+
+Wazuh's `different_url` / `different_srcip` are preserved through to
+IR as a `VALUE_COUNT` correlation with `condition_field` set to the
+differing field, and the native emitter produces
+`streamstats dc(<field>) time_window=…` — semantically equivalent to
+Wazuh's runtime behaviour.
+
+`temporal_ordered` (Sigma 2.x correlation) is emitted as a cascading
+`streamstats count(eval(_rt_step=i))` chain where each intermediate
+step must have been observed in the preceding window before the final
+step can fire. Because the emitter only sees one rule at a time, the
+caller supplies predicates for the referenced rules via the
+`related_predicates` constructor argument. Without that mapping, the
+rule is labelled UNSUPPORTED rather than silently producing a wrong
+query.
 
 ## Verify harness
 

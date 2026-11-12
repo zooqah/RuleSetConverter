@@ -94,8 +94,11 @@ default.
 - **Phase 2 ✓** — Real Wazuh→ECS→CIM mapping library with chained
   composition (`extends:`), `savedsearches.conf` output format with
   batch combination, `finalize_batch` emitter hook.
-- Phase 3 — Extended native correlation (temporal_ordered,
-  different_url, tumbling-window option).
+- **Phase 3 ✓** — Extended native correlation: `different_url` /
+  `different_srcip` parse to `VALUE_COUNT` and emit `streamstats dc(X)`;
+  opt-in tumbling-window mode (`SplunkNativeEmitter(window_mode="tumbling")`)
+  with APPROXIMATE labelling; `temporal_ordered` cascading-streamstats
+  SPL (callers supply `related_predicates`).
 - Phase 4 — Sigma and Elastic parsers; Elastic/KQL as a second target.
 
 ## License

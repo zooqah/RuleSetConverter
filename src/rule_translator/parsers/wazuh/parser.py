@@ -392,6 +392,33 @@ class WazuhParser(BaseParser):
         if img_el is not None and _text(img_el):
             rules.append(RuleRef(name=_text(img_el)))
 
+        # ``different_url`` / ``different_srcip`` turn Wazuh's "count
+        # events" into "count distinct values of X". When present with a
+        # frequency we emit VALUE_COUNT instead of EVENT_COUNT so the
+        # native emitter can produce a `streamstats dc(X)` query.
+        different_fields: list[str] = []
+        if rule_el.find("different_url") is not None:
+            different_fields.append("url")
+        if rule_el.find("different_srcip") is not None:
+            different_fields.append("src_ip")
+
+        if has_freq and different_fields:
+            if len(different_fields) > 1:
+                notes.append(
+                    "multiple different_* fields present; value_count on first "
+                    f"({different_fields[0]}) — refine via post-filter if needed"
+                )
+            return Correlation(
+                type=CorrelationType.VALUE_COUNT,
+                rules=rules,
+                group_by=group_by,
+                timeframe=timeframe,
+                condition_op="gte",
+                condition_count=int(freq_text),
+                condition_field=different_fields[0],
+                notes=notes,
+            )
+
         if has_freq:
             return Correlation(
                 type=CorrelationType.EVENT_COUNT,
