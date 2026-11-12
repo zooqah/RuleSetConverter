@@ -1,0 +1,37 @@
+# Wazuh → Splunk CIM, built by chaining wazuh_to_ecs then ecs_to_cim.
+#
+# Child mappings may add further overrides. Any field declared in
+# ``fields:`` here takes precedence over the composed parents.
+#
+# This is the mapping to pass to CLI when emitting SPL for a Splunk
+# deployment with CIM-compliant data models:
+#
+#     ruletr convert rules/ --from wazuh --to splunk \
+#         --map mappings/wazuh_to_cim.yml -o out/
+
+name: wazuh_to_cim
+version: 1
+source: wazuh
+target: splunk_cim
+
+extends:
+  - wazuh_to_ecs.yml
+  - ecs_to_cim.yml
+
+fields:
+  # Direct Wazuh → CIM overrides for frequently-used fields, so we don't
+  # pay the two-hop lookup at emit time. These must stay in sync with
+  # the two parent files above.
+  full_log: _raw
+  srcip: src
+  src_ip: src
+  dstip: dest
+  dst_ip: dest
+  srcport: src_port
+  src_port: src_port
+  user: user
+  srcuser: user
+
+group_by:
+  src_ip: src
+  user: user

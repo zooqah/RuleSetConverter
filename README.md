@@ -48,6 +48,10 @@ ruletr convert rules/ --from wazuh --to splunk -o out/ --report out/report.json
 # Convert using a field mapping (e.g. Wazuh → Splunk CIM)
 ruletr convert rules/ --from wazuh --to splunk --map mappings/wazuh_to_cim.yml -o out/
 
+# Emit a single savedsearches.conf (stanzas, disabled by default)
+ruletr convert rules/ --from wazuh --to splunk-savedsearches \
+    --map mappings/wazuh_to_cim.yml -o out/
+
 # Verify an emitted Sigma rule against a synthetic event stream
 ruletr verify out/sshd_bruteforce__99002.sigma.yml events.jsonl expected.json
 ```
@@ -87,7 +91,9 @@ default.
 
 - **Phase 1 ✓** — IR, Wazuh parser, Sigma emitter, Splunk emitters,
   CLI, verify harness, synthetic fixtures.
-- Phase 2 — Full field-mapping library + `savedsearches.conf` output.
+- **Phase 2 ✓** — Real Wazuh→ECS→CIM mapping library with chained
+  composition (`extends:`), `savedsearches.conf` output format with
+  batch combination, `finalize_batch` emitter hook.
 - Phase 3 — Extended native correlation (temporal_ordered,
   different_url, tumbling-window option).
 - Phase 4 — Sigma and Elastic parsers; Elastic/KQL as a second target.

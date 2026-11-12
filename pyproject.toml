@@ -48,6 +48,7 @@ wazuh = "rule_translator.parsers.wazuh.parser:WazuhParser"
 sigma = "rule_translator.emitters.sigma.emitter:SigmaEmitter"
 splunk = "rule_translator.emitters.splunk.pysigma_backend:SplunkEmitter"
 splunk-native = "rule_translator.emitters.splunk.native:SplunkNativeEmitter"
+splunk-savedsearches = "rule_translator.emitters.splunk.savedsearches:SplunkSavedsearchesEmitter"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/rule_translator"]

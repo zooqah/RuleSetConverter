@@ -1,0 +1,78 @@
+# Wazuh decoded field → Elastic Common Schema (ECS).
+#
+# Sources:
+#   - Wazuh v4.x documentation (decoders, data.* paths)
+#   - ECS 8.x field reference (https://www.elastic.co/guide/en/ecs/current/)
+#
+# Scope: covers the fields emitted by Wazuh's default decoders we care
+# about in Phase 2 (sshd, Windows Sysmon via wazuh-modulesd, apache/nginx
+# web access, generic srcip/user). Extend as needed.
+
+name: wazuh_to_ecs
+version: 1
+source: wazuh
+target: ecs
+
+fields:
+  # Generic Wazuh → ECS
+  full_log: message
+  srcip: source.ip
+  src_ip: source.ip
+  dstip: destination.ip
+  dst_ip: destination.ip
+  srcport: source.port
+  src_port: source.port
+  dstport: destination.port
+  dst_port: destination.port
+  srcuser: source.user.name
+  user: user.name
+  dstuser: destination.user.name
+  program_name: process.name
+  protocol: network.protocol
+  action: event.action
+  status: event.outcome
+  url: url.full
+  hostname: host.name
+  agent.name: agent.name
+  agent.ip: agent.ip
+
+  # Wazuh Windows (windows_eventchannel decoder, win.* namespace)
+  win.system.providerName: winlog.provider_name
+  win.system.eventID: winlog.event_id
+  win.system.channel: winlog.channel
+  win.system.computer: host.name
+  win.system.eventRecordID: winlog.record_id
+  win.eventdata.image: process.executable
+  win.eventdata.Image: process.executable
+  win.eventdata.commandLine: process.command_line
+  win.eventdata.CommandLine: process.command_line
+  win.eventdata.parentImage: process.parent.executable
+  win.eventdata.ParentImage: process.parent.executable
+  win.eventdata.parentCommandLine: process.parent.command_line
+  win.eventdata.ParentCommandLine: process.parent.command_line
+  win.eventdata.user: user.name
+  win.eventdata.targetFilename: file.path
+  win.eventdata.TargetFilename: file.path
+  win.eventdata.hashes: process.hash
+  win.eventdata.sourceIp: source.ip
+  win.eventdata.SourceIp: source.ip
+  win.eventdata.destinationIp: destination.ip
+  win.eventdata.DestinationIp: destination.ip
+
+  # Wazuh data.* path (rootcheck / syscheck / custom decoders)
+  data.srcip: source.ip
+  data.dstip: destination.ip
+  data.srcuser: source.user.name
+  data.dstuser: destination.user.name
+  data.url: url.full
+  data.action: event.action
+  data.id: event.code
+  data.protocol: network.protocol
+
+group_by:
+  # Correlation group-by keys that are already in canonical form stay the
+  # same — this section only overrides when the IR's group-by name differs
+  # from the detection-field name.
+  src_ip: source.ip
+  src_port: source.port
+  user: user.name

@@ -45,12 +45,14 @@ def _register_builtins() -> None:
     from rule_translator.emitters.sigma.emitter import SigmaEmitter
     from rule_translator.emitters.splunk.native import SplunkNativeEmitter
     from rule_translator.emitters.splunk.pysigma_backend import SplunkEmitter
+    from rule_translator.emitters.splunk.savedsearches import SplunkSavedsearchesEmitter
     from rule_translator.parsers.wazuh.parser import WazuhParser
 
     register_parser(WazuhParser)
     register_emitter(SigmaEmitter)
     register_emitter(SplunkEmitter)
     register_emitter(SplunkNativeEmitter)
+    register_emitter(SplunkSavedsearchesEmitter)
 
 
 def _load_entry_points() -> None:

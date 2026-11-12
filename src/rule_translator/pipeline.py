@@ -1,6 +1,7 @@
 """End-to-end translation pipeline.
 
 parse (source) → map (optional) → emit (target) → report
+                                                 → finalize_batch (combined artifacts)
 """
 from __future__ import annotations
 
@@ -61,6 +62,9 @@ def convert_path(
 
     output_dir.mkdir(parents=True, exist_ok=True)
 
+    # Accumulated (rule, result) pairs for finalize_batch.
+    batch: list[tuple[Rule, EmitResult]] = []
+
     for src_file in files:
         try:
             parse_result = parser.parse(src_file)
@@ -106,7 +110,11 @@ def convert_path(
 
             emit_result.unmapped_fields = list(set(emit_result.unmapped_fields + unmapped))
 
-            out_path = _write_output(output_dir, src_file, rule, emitter.file_extension, emit_result)
+            out_path: Path | None = None
+            if not emitter.combined_output:
+                out_path = _write_per_rule_output(
+                    output_dir, src_file, rule, emitter.file_extension, emit_result
+                )
 
             report.rules.append(
                 RuleReport(
@@ -117,14 +125,20 @@ def convert_path(
                     fidelity=emit_result.fidelity,
                     notes=emit_result.notes,
                     unmapped_fields=emit_result.unmapped_fields,
-                    output_path=str(out_path),
+                    output_path=str(out_path) if out_path else None,
                 )
             )
+            batch.append((rule, emit_result))
+
+    # Combined-output emitters (e.g. savedsearches) write here.
+    combined_path = emitter.finalize_batch(batch, output_dir)
+    if combined_path is not None:
+        report.global_warnings.append(f"combined output written to {combined_path}")
 
     return report
 
 
-def _write_output(
+def _write_per_rule_output(
     output_dir: Path,
     src_file: Path,
     rule: Rule,

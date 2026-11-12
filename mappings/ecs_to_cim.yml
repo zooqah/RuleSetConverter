@@ -1,0 +1,57 @@
+# ECS → Splunk Common Information Model (CIM).
+#
+# Sources:
+#   - ECS 8.x field reference
+#   - Splunk CIM 5.x data models (Authentication, Network_Traffic,
+#     Endpoint, Web)
+#
+# CIM is "flat" — model-prefixed names are optional. We use the
+# common un-prefixed CIM names (src, dest, user, process) which work
+# across data models.
+
+name: ecs_to_cim
+version: 1
+source: ecs
+target: splunk_cim
+
+fields:
+  message: _raw
+  source.ip: src
+  destination.ip: dest
+  source.port: src_port
+  destination.port: dest_port
+  source.user.name: user
+  destination.user.name: dest_user
+  user.name: user
+  host.name: host
+  host.hostname: host
+  agent.name: dvc
+  agent.ip: dvc_ip
+
+  # Process (CIM Endpoint)
+  process.name: process_name
+  process.executable: process_path
+  process.command_line: process
+  process.parent.executable: parent_process_path
+  process.parent.command_line: parent_process
+  process.hash: process_hash
+
+  # Network / web
+  network.protocol: transport
+  event.action: action
+  event.outcome: status
+  event.code: signature_id
+  url.full: url
+
+  # Windows (Splunk CIM Endpoint + Change_Analysis)
+  winlog.provider_name: vendor_product
+  winlog.event_id: signature_id
+  winlog.channel: source
+  winlog.record_id: record_id
+  file.path: file_path
+
+group_by:
+  source.ip: src
+  destination.ip: dest
+  user.name: user
+  source.port: src_port
