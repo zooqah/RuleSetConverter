@@ -85,7 +85,7 @@ def verify_cmd(
 
 def _print_report(report) -> None:  # type: ignore[no-untyped-def]
     summary = report.summary()
-    table = Table(title=f"{report.source_format} → {report.target_format}")
+    table = Table(title=f"{report.source_format} -> {report.target_format}")
     table.add_column("rule_id")
     table.add_column("fidelity")
     table.add_column("output")

@@ -350,28 +350,40 @@ class WazuhParser(BaseParser):
         ims_el = rule_el.find("if_matched_sid")
         img_el = rule_el.find("if_matched_group")
 
-        freq_text = freq_attr if (freq_attr and freq_attr.isdigit()) else (
-            _text(freq_el) if freq_el is not None else ""
-        )
-        tf_text = tf_attr if (tf_attr and tf_attr.isdigit()) else (
-            _text(tf_el) if tf_el is not None else ""
-        )
+        freq_text_raw = freq_attr or (_text(freq_el) if freq_el is not None else "")
+        tf_text_raw = tf_attr or (_text(tf_el) if tf_el is not None else "")
+        freq_text = freq_text_raw if freq_text_raw.isdigit() else ""
+        tf_text = tf_text_raw if tf_text_raw.isdigit() else ""
 
-        has_freq = freq_text.isdigit()
-        has_tf = tf_text.isdigit()
+        has_freq = bool(freq_text)
+        has_tf = bool(tf_text)
+        freq_is_variable = (not has_freq) and freq_text_raw.startswith("$")
+        tf_is_variable = (not has_tf) and tf_text_raw.startswith("$")
 
-        if not (has_freq or ims_el is not None or img_el is not None):
+        if not (has_freq or freq_is_variable or ims_el is not None or img_el is not None):
             return None
 
-        if has_freq and not has_tf:
-            timeframe = timedelta(seconds=10)
-            notes = ["timeframe not specified; using Wazuh default of 10s"]
-        elif has_tf:
+        notes: list[str] = []
+        if freq_is_variable:
+            notes.append(
+                f"Wazuh frequency was the variable reference {freq_text_raw!r}; "
+                "numeric threshold unknown — downstream emitters will mark APPROXIMATE."
+            )
+        if tf_is_variable:
+            notes.append(
+                f"Wazuh timeframe was the variable reference {tf_text_raw!r}; "
+                "window length unknown — defaulting to 60s."
+            )
+
+        if has_tf:
             timeframe = timedelta(seconds=int(tf_text))
-            notes = []
+        elif has_freq:
+            timeframe = timedelta(seconds=10)
+            notes.append("timeframe not specified; using Wazuh default of 10s")
         else:
             timeframe = timedelta(seconds=60)
-            notes = ["no timeframe on if_matched_sid; defaulted to 60s"]
+            if not tf_is_variable:
+                notes.append("no timeframe on if_matched_sid; defaulted to 60s")
 
         group_by: list[str] = []
         if rule_el.find("same_source_ip") is not None:
@@ -459,5 +471,18 @@ class WazuhParser(BaseParser):
             category = "authentication"
         if {"web", "apache", "nginx"} & g:
             category = "webserver"
+
+        # Sigma + pySigma require a non-empty logsource. If our
+        # heuristics failed, derive a best-effort fallback so downstream
+        # backends can still convert the rule.
+        if product is None and service is None and category is None:
+            if decoded_as:
+                service = decoded_as.lower()
+            elif groups:
+                # Use the first Wazuh group as category — not perfect
+                # Sigma taxonomy, but stable and informative.
+                category = groups[0].lower()
+            else:
+                category = "wazuh"
 
         return LogSource(product=product, service=service, category=category)

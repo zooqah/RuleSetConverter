@@ -73,40 +73,47 @@ class SplunkEmitter(BaseEmitter):
             backend = self._get_backend()
             queries = backend.convert(collection)
         except Exception as exc:
-            if has_correlation:
-                # Hand off to native emitter.
-                from rule_translator.emitters.splunk.native import SplunkNativeEmitter
+            # Hand off to native emitter for ANY pySigma failure — it
+            # handles correlation, multi-regex, and regex dialects
+            # pySigma rejects (PCRE2-only constructs like \p, (*UTF),
+            # \N{U+...}) that Splunk's own regex engine may still parse.
+            from rule_translator.emitters.splunk.native import SplunkNativeEmitter
 
-                native = SplunkNativeEmitter()
-                native_result = native.emit(rule)
-                native_result.notes.insert(
-                    0,
-                    f"pySigma Splunk backend could not convert correlation "
-                    f"({type(exc).__name__}: {exc}); used native emitter",
-                )
-                native_result.sigma_yaml = sigma_yaml
-                return native_result
-
-            return EmitResult(
-                rule_id=rule.id,
-                source_format=rule.source_format,
-                target_format="splunk",
-                output="",
-                fidelity=Fidelity.UNSUPPORTED,
-                notes=[*notes, f"pySigma conversion failed: {type(exc).__name__}: {exc}"],
-                sigma_yaml=sigma_yaml,
+            native = SplunkNativeEmitter()
+            native_result = native.emit(rule)
+            reason = "correlation" if has_correlation else type(exc).__name__
+            native_result.notes.insert(
+                0,
+                f"pySigma Splunk backend rejected rule ({reason}: {exc}); "
+                "used native emitter. The original regex/predicate is "
+                "passed through verbatim — review whether Splunk accepts it.",
             )
+            if has_correlation:
+                native_result.fidelity = native_result.fidelity
+            else:
+                # Non-correlation fallback: native matches semantics
+                # exactly, but regex dialect may still differ.
+                native_result.fidelity = Fidelity.APPROXIMATE
+            native_result.sigma_yaml = sigma_yaml
+            return native_result
 
         if not queries:
-            return EmitResult(
-                rule_id=rule.id,
-                source_format=rule.source_format,
-                target_format="splunk",
-                output="",
-                fidelity=Fidelity.UNSUPPORTED,
-                notes=[*notes, "pySigma Splunk backend returned no queries"],
-                sigma_yaml=sigma_yaml,
+            # pySigma-backend-splunk silently returns [] for some inputs
+            # it can't express cleanly in SPL — e.g. multiple regex
+            # fields ANDed together. Rather than report UNSUPPORTED,
+            # fall back to our native emitter (which handles arbitrary
+            # multi-regex just fine) and record the drift.
+            from rule_translator.emitters.splunk.native import SplunkNativeEmitter
+
+            native = SplunkNativeEmitter()
+            native_result = native.emit(rule)
+            native_result.notes.insert(
+                0,
+                "pySigma Splunk backend returned no queries (likely multi-regex "
+                "or other unsupported shape); used native emitter instead",
             )
+            native_result.sigma_yaml = sigma_yaml
+            return native_result
 
         output = "\n".join(str(q) for q in queries)
         fidelity = sigma_result.fidelity  # inherit from Sigma stage

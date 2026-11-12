@@ -30,6 +30,8 @@ from rule_translator.ir import (
     Selection,
 )
 
+__all__ = ["SigmaEmitter"]
+
 
 _MODIFIER_SUFFIX: dict[Modifier, str] = {
     Modifier.EQUALS: "",
@@ -80,14 +82,28 @@ class SigmaEmitter(BaseEmitter):
         yaml.safe_dump(corr_doc, buf, sort_keys=False, allow_unicode=True)
         output = buf.getvalue()
 
-        # Correlation translation is EXACT when we have a direct Sigma type;
-        # we only mark APPROXIMATE for things like different_* that we can't
-        # yet express.
+        # Correlation translation is EXACT when we have a direct Sigma
+        # type (event_count / value_count / temporal / temporal_ordered).
+        # `different_url` / `different_srcip` DO round-trip cleanly: our
+        # Wazuh parser folds them into a VALUE_COUNT correlation with
+        # ``condition_field``, which is a first-class Sigma correlation
+        # shape. Only downgrade if the parser preserved the Wazuh flag
+        # WITHOUT producing a matching value_count — i.e. different_*
+        # appeared but no frequency was given, so we couldn't infer a
+        # threshold.
         fidelity = Fidelity.EXACT
         wz = rule.wazuh()
-        if wz and (wz.different_srcip or wz.different_url):
+        if (
+            wz
+            and (wz.different_srcip or wz.different_url)
+            and rule.correlation is not None
+            and rule.correlation.type != CorrelationType.VALUE_COUNT
+        ):
             fidelity = Fidelity.APPROXIMATE
-            notes.append("Wazuh different_srcip/different_url not expressible in Sigma correlation; downgraded to APPROXIMATE")
+            notes.append(
+                "Wazuh different_srcip/different_url without frequency: "
+                "no distinct-count threshold inferred; downgraded to APPROXIMATE"
+            )
 
         return EmitResult(
             rule_id=rule.id,
@@ -101,12 +117,22 @@ class SigmaEmitter(BaseEmitter):
 
     # ------------------------------------------------------------------
     def _build_base_doc(self, rule: Rule, notes: list[str]) -> dict[str, Any]:
+        # Sigma spec: title <= 256 chars. Preserve the full text in
+        # description so nothing is lost.
+        title = rule.title
+        if len(title) > 256:
+            title = title[:253] + "..."
+            notes.append(
+                f"rule title truncated to 256 chars for Sigma compliance; "
+                f"original length {len(rule.title)}"
+            )
         doc: dict[str, Any] = {
-            "title": rule.title,
+            "title": title,
             "id": rule.id,
         }
-        if rule.description and rule.description != rule.title:
-            doc["description"] = rule.description
+        full_desc = rule.description if rule.description != rule.title else rule.title
+        if full_desc and full_desc != title:
+            doc["description"] = full_desc
         if rule.status:
             doc["status"] = rule.status.value
         if rule.author:
