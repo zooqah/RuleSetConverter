@@ -1,0 +1,25 @@
+<!--
+  Synthetic Wazuh rule (not from upstream GPLv2 ruleset).
+  Exercises: match, frequency+timeframe, same_source_ip (event_count correlation).
+-->
+<group name="syslog,sshd,authentication_failures">
+  <rule id="99001" level="5">
+    <decoded_as>sshd</decoded_as>
+    <match>Failed password</match>
+    <description>sshd: failed password</description>
+    <mitre>
+      <id>t1110</id>
+    </mitre>
+    <group>authentication_failed,</group>
+  </rule>
+
+  <rule id="99002" level="10" frequency="5" timeframe="120">
+    <if_matched_sid>99001</if_matched_sid>
+    <same_source_ip />
+    <description>sshd: possible brute force attack</description>
+    <mitre>
+      <id>t1110.001</id>
+    </mitre>
+    <group>authentication_failures,</group>
+  </rule>
+</group>

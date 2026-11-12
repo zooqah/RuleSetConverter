@@ -1,0 +1,21 @@
+<!--
+  Synthetic Wazuh chain: parent 99100 matches a login attempt; child 99101
+  narrows on "root" user using if_sid (NOT if_matched_sid — pure dependency,
+  no correlation). The child adds no new correlation.
+-->
+<group name="syslog,authentication_success,">
+  <rule id="99100" level="3">
+    <decoded_as>sshd</decoded_as>
+    <match>Accepted password</match>
+    <description>sshd: successful login</description>
+  </rule>
+
+  <rule id="99101" level="8">
+    <if_sid>99100</if_sid>
+    <match>for root</match>
+    <description>sshd: successful login as root</description>
+    <mitre>
+      <id>t1078.003</id>
+    </mitre>
+  </rule>
+</group>

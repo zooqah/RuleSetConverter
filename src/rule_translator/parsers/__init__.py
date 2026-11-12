@@ -1,0 +1,1 @@
+"""Parsers: source-format → IR."""

@@ -1,0 +1,5 @@
+{
+  "comment": "5 failed logins from 10.0.0.5 within 120s window closes at index 4; the lone 10.0.0.6 (idx 5) and the late 10.0.0.5 (idx 6, 150s gap) do not.",
+  "fires_on_indices": [4],
+  "which_rule": "99002"
+}

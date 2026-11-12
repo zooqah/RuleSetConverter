@@ -1,0 +1,78 @@
+[build-system]
+requires = ["hatchling>=1.24"]
+build-backend = "hatchling.build"
+
+[project]
+name = "rule-translator"
+version = "0.1.0"
+description = "Translate detection rules between SIEM/EDR formats via a canonical IR (Wazuh XML → Sigma / Splunk SPL, extensible)."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "Apache-2.0" }
+authors = [{ name = "rule-translator contributors" }]
+keywords = ["sigma", "siem", "detection", "wazuh", "splunk", "security"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Information Technology",
+    "License :: OSI Approved :: Apache Software License",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Security",
+]
+dependencies = [
+    "typer>=0.12",
+    "pydantic>=2.6",
+    "lxml>=5.1",
+    "PyYAML>=6.0",
+    "rich>=13.7",
+    "pysigma>=0.11",
+    "pysigma-backend-splunk>=1.1",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "pytest-cov>=5.0",
+    "ruff>=0.4",
+    "mypy>=1.10",
+    "types-PyYAML",
+]
+
+[project.scripts]
+ruletr = "rule_translator.cli:app"
+
+[project.entry-points."rule_translator.parsers"]
+wazuh = "rule_translator.parsers.wazuh.parser:WazuhParser"
+
+[project.entry-points."rule_translator.emitters"]
+sigma = "rule_translator.emitters.sigma.emitter:SigmaEmitter"
+splunk = "rule_translator.emitters.splunk.pysigma_backend:SplunkEmitter"
+splunk-native = "rule_translator.emitters.splunk.native:SplunkNativeEmitter"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/rule_translator"]
+
+[tool.hatch.build.targets.sdist]
+include = ["src", "mappings", "tests", "docs", "scripts", "README.md", "LICENSE"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF"]
+ignore = ["E501"]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+warn_unused_ignores = true
+disallow_untyped_decorators = false
+plugins = ["pydantic.mypy"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "integration: tests that require external data (e.g. Wazuh upstream ruleset); skipped by default in CI",
+]
+addopts = "-ra -q -m 'not integration'"

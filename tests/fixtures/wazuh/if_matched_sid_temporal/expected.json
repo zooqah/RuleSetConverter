@@ -1,0 +1,5 @@
+{
+  "comment": "Temporal correlation on parent rule 99200 ('Failed password'). Base matches at idx 0,1,2. At idx 0 only self in window (count=1); at idx 1 both 0 and 1 (count=2); at idx 2 window [idx2.time-60s, idx2.time] contains only idx 2. All three events fall in a sliding window that contains ≥1 base hit of the parent match, so fire on 0,1,2.",
+  "fires_on_indices": [0, 1, 2],
+  "which_rule": "99201"
+}

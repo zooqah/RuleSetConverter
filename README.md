@@ -1,0 +1,99 @@
+# rule-translator
+
+Translate detection rules between SIEM/EDR formats through a canonical
+Intermediate Representation.
+
+- Current source formats: **Wazuh XML**
+- Current target formats: **Sigma YAML**, **Splunk SPL** (via pySigma and
+  a native correlation emitter)
+- Planned: Sigma (parser), Elastic KQL/EQL, Sentinel KQL, QRadar AQL,
+  Chronicle YARA-L.
+
+## Architecture
+
+```
+  Wazuh XML  ──► Parser  ──► Canonical IR  ──► (optional) FieldMap  ──► Emitter  ──► Sigma / SPL / ...
+                              ▲
+                              │
+                     first-class correlation nodes
+                     (event_count, value_count, temporal, temporal_ordered)
+```
+
+Rules that round-trip through Sigma use the Sigma emitter plus
+pySigma-backend-splunk. Rules that Sigma cannot express (or that the
+installed pySigma backend version does not support) fall back to a
+hand-written native Splunk emitter. Every converted rule is tagged with
+a **Fidelity** label — `exact`, `approximate`, `unsupported`, or
+`unverified` — along with notes explaining any drift.
+
+## Install
+
+```
+uv sync
+# or: python -m venv .venv && . .venv/Scripts/activate && pip install -e .[dev]
+```
+
+## Usage
+
+```
+# List available formats
+ruletr list formats
+
+# Convert a single Wazuh rule file to Sigma YAML
+ruletr convert path/to/rules.xml --from wazuh --to sigma -o out/
+
+# Convert a directory to Splunk SPL via pySigma + fallback to native emitter
+ruletr convert rules/ --from wazuh --to splunk -o out/ --report out/report.json
+
+# Convert using a field mapping (e.g. Wazuh → Splunk CIM)
+ruletr convert rules/ --from wazuh --to splunk --map mappings/wazuh_to_cim.yml -o out/
+
+# Verify an emitted Sigma rule against a synthetic event stream
+ruletr verify out/sshd_bruteforce__99002.sigma.yml events.jsonl expected.json
+```
+
+## Fidelity labels
+
+| label | meaning |
+|--|--|
+| `exact` | Target engine expresses the same semantics. |
+| `approximate` | Semantics drift (e.g. tumbling window instead of sliding); `notes` explains the drift. |
+| `unsupported` | Target cannot express the rule; no query emitted. Sigma YAML side-car is still written for audit. |
+| `unverified` | Produced by an unaudited path (e.g. LLM-assist) and did not pass `ruletr verify`. **Do not deploy.** |
+
+## Fixtures and the Wazuh ruleset
+
+`tests/fixtures/wazuh/` contains **synthetic** Wazuh-syntax rules
+authored for this project (Apache-2.0). They exercise the Phase 1 code
+paths: simple match, field regex, if_sid chain, if_matched_sid temporal
+correlation, frequency+timeframe event-count correlation, unresolved
+chain.
+
+**The upstream Wazuh ruleset (`wazuh/wazuh` → `ruleset/rules/`) is
+licensed under GPLv2 and is NOT redistributed with this repository.**
+To exercise rule-translator against real Wazuh rules, run:
+
+```
+scripts/fetch_wazuh_rules.sh            # default: v4.9.0
+WAZUH_BRANCH=v4.10.0 scripts/fetch_wazuh_rules.sh
+```
+
+The script downloads into `tests/fixtures/_upstream/wazuh/` which is
+gitignored. Integration tests against upstream data are only run when
+`pytest -m integration` is used — CI stays on synthetic fixtures by
+default.
+
+## Phase status
+
+- **Phase 1 ✓** — IR, Wazuh parser, Sigma emitter, Splunk emitters,
+  CLI, verify harness, synthetic fixtures.
+- Phase 2 — Full field-mapping library + `savedsearches.conf` output.
+- Phase 3 — Extended native correlation (temporal_ordered,
+  different_url, tumbling-window option).
+- Phase 4 — Sigma and Elastic parsers; Elastic/KQL as a second target.
+
+## License
+
+Apache-2.0 for this project. Note that generated rules carry no new
+license from this tool — their licensing is inherited from the source
+rules you give it. Wazuh's upstream ruleset is GPLv2.

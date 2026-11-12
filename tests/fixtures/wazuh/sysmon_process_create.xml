@@ -1,0 +1,16 @@
+<!--
+  Synthetic Wazuh rule exercising <field name="..."> with regex on a decoded Windows field.
+-->
+<group name="windows,sysmon,">
+  <rule id="99010" level="12">
+    <decoded_as>windows_eventchannel</decoded_as>
+    <field name="win.system.providerName">Microsoft-Windows-Sysmon</field>
+    <field name="win.system.eventID">^1$</field>
+    <field name="win.eventdata.image">(?i)\\powershell\.exe$</field>
+    <description>Sysmon: powershell.exe process creation</description>
+    <mitre>
+      <id>t1059.001</id>
+    </mitre>
+    <group>process_creation,</group>
+  </rule>
+</group>
