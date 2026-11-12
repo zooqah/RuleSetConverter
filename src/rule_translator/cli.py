@@ -31,15 +31,28 @@ def convert_cmd(
     output_dir: Annotated[Path, typer.Option("-o", "--out", help="Output directory")] = Path("out"),
     mapping: Annotated[Path | None, typer.Option("--map", help="Optional field-mapping YAML")] = None,
     report_path: Annotated[Path | None, typer.Option("--report", help="Write report JSON to this path")] = None,
+    namespace: Annotated[
+        str | None,
+        typer.Option(
+            "--namespace",
+            help="Namespace (e.g. 'customer-a') stirred into rule ids, stanza names and file names "
+            "to avoid collisions with other imported rulesets. Must match ^[a-z0-9_-]{1,32}$.",
+        ),
+    ] = None,
 ) -> None:
     """Convert one or more rule files."""
-    report = convert_path(
-        input_path=input_path,
-        output_dir=output_dir,
-        source=source,
-        target=target,
-        mapping_path=mapping,
-    )
+    try:
+        report = convert_path(
+            input_path=input_path,
+            output_dir=output_dir,
+            source=source,
+            target=target,
+            mapping_path=mapping,
+            namespace=namespace,
+        )
+    except ValueError as exc:
+        _console.print(f"[red]error:[/red] {exc}")
+        raise typer.Exit(code=2) from exc
 
     _print_report(report)
 
@@ -95,6 +108,13 @@ def _print_report(report) -> None:  # type: ignore[no-untyped-def]
         table.add_row(r.rule_id[:12], r.fidelity.value, r.output_path or "-", notes)
     _console.print(table)
     _console.print(json.dumps(summary, indent=2))
+    if report.namespace:
+        _console.print(f"[cyan]namespace:[/cyan] {report.namespace}")
+    if report.collisions:
+        _console.print(
+            f"[yellow]collisions auto-resolved:[/yellow] {len(report.collisions)} "
+            "(see report.json for details)"
+        )
     for w in report.global_warnings[:25]:
         _console.print(f"[yellow]warn:[/yellow] {w}")
 

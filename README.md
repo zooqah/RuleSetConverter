@@ -51,6 +51,14 @@ ruletr convert rules/ --from wazuh --to splunk -o out/ --report out/report.json
 # Convert using a field mapping (e.g. Wazuh → Splunk CIM)
 ruletr convert rules/ --from wazuh --to splunk --map mappings/wazuh_to_cim.yml -o out/
 
+# Deploy two independent rulesets side-by-side via namespaces
+ruletr convert vendor-a/ --from wazuh --to splunk-savedsearches \
+    --namespace customer-a -o out_a/
+ruletr convert vendor-b/ --from wazuh --to splunk-savedsearches \
+    --namespace customer-b -o out_b/
+# → stanza names, rule UUIDs, and file names are fully disjoint
+#   (`[ruletr/customer-a - ...]` vs `[ruletr/customer-b - ...]`)
+
 # Emit a single savedsearches.conf (stanzas, disabled by default)
 ruletr convert rules/ --from wazuh --to splunk-savedsearches \
     --map mappings/wazuh_to_cim.yml -o out/

@@ -40,6 +40,7 @@ from pathlib import Path
 from rule_translator.emitters.base import BaseEmitter
 from rule_translator.emitters.splunk.pysigma_backend import SplunkEmitter
 from rule_translator.ir import EmitResult, Fidelity, Rule
+from rule_translator.namespace import namespaced_stanza_prefix
 
 
 def _escape_conf_value(v: str) -> str:
@@ -55,14 +56,13 @@ def _escape_conf_value(v: str) -> str:
     return v.replace("\r\n", " ").replace("\n", " ").strip()
 
 
-def _stanza_name(rule: Rule) -> str:
-    # Keep the rule's human title; prefix with ``ruletr -`` so stanzas
-    # are easy to filter in the UI.
+def _stanza_name(rule: Rule, namespace: str | None) -> str:
+    # Human title; prefix with ``ruletr`` (or ``ruletr/<ns>``) so
+    # stanzas filter cleanly in the Splunk UI and never collide across
+    # independent deployments.
     title = rule.title.strip() or f"rule-{rule.id[:8]}"
-    # Splunk stanza names tolerate most chars but not newlines or the
-    # closing bracket. Strip both.
     safe = title.replace("\n", " ").replace("]", "")
-    return f"ruletr - {safe}"
+    return f"{namespaced_stanza_prefix(namespace)} - {safe}"
 
 
 def _earliest_for(rule: Rule) -> str:
@@ -93,6 +93,8 @@ class SplunkSavedsearchesEmitter(BaseEmitter):
 
     def __init__(self) -> None:
         self._inner = SplunkEmitter()
+        # Pipeline sets this attribute before calling emit().
+        self.namespace: str | None = None
 
     def emit(self, rule: Rule) -> EmitResult:
         inner = self._inner.emit(rule)
@@ -102,7 +104,7 @@ class SplunkSavedsearchesEmitter(BaseEmitter):
             # Emit a disabled stanza with a WARNING key so the operator
             # sees it, but no `search` line that could run.
             stanza = (
-                f"[{_stanza_name(rule)}]\n"
+                f"[{_stanza_name(rule, self.namespace)}]\n"
                 f"description = UNSUPPORTED — no query emitted. See .sigma.yml side-car.\n"
                 f"disabled = 1\n"
                 f"ruletr.rule_id = {rule.id}\n"
@@ -123,7 +125,7 @@ class SplunkSavedsearchesEmitter(BaseEmitter):
         spl = _escape_conf_value(inner.output)
 
         stanza_lines = [
-            f"[{_stanza_name(rule)}]",
+            f"[{_stanza_name(rule, self.namespace)}]",
             f"search = {spl}",
             f"description = {description}",
             f"dispatch.earliest_time = {_earliest_for(rule)}",
@@ -166,7 +168,28 @@ class SplunkSavedsearchesEmitter(BaseEmitter):
             "# ruletr.rule_id and ruletr.fidelity are custom keys for traceability.\n"
             "\n"
         )
-        body = "\n".join(r.output for _, r in results if r.output)
+        # Resolve duplicate stanza headers by appending ` (2)`, ` (3)`,
+        # etc. Splunk silently keeps only the *last* occurrence of a
+        # duplicate stanza, which would quietly drop rules.
+        seen_headers: dict[str, int] = {}
+        resolved_bodies: list[str] = []
+        for _, r in results:
+            if not r.output:
+                continue
+            lines = r.output.splitlines()
+            if not lines or not lines[0].startswith("["):
+                resolved_bodies.append(r.output)
+                continue
+            header_line = lines[0]
+            count = seen_headers.get(header_line, 0) + 1
+            seen_headers[header_line] = count
+            if count > 1:
+                # `[ruletr - foo]` → `[ruletr - foo (2)]`
+                new_header = header_line[:-1] + f" ({count})]"
+                lines[0] = new_header
+            resolved_bodies.append("\n".join(lines))
+
+        body = "\n".join(resolved_bodies)
         out_path = output_dir / "savedsearches.conf"
         out_path.write_text(header + body, encoding="utf-8")
 

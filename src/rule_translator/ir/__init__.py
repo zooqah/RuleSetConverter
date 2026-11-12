@@ -23,12 +23,14 @@ from rule_translator.ir.models import (
     WazuhExt,
 )
 from rule_translator.ir.report import (
+    CollisionReport,
     ConversionReport,
     EmitResult,
     RuleReport,
 )
 
 __all__ = [
+    "CollisionReport",
     "Correlation",
     "CorrelationType",
     "ConversionReport",
