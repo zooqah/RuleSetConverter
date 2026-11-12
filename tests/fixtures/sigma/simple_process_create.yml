@@ -1,0 +1,25 @@
+title: Suspicious powershell process creation
+id: 00000000-0000-0000-0000-000000000001
+status: experimental
+description: Fires when powershell.exe is started.
+author: rule-translator tests
+references:
+  - https://attack.mitre.org/techniques/T1059/001/
+logsource:
+  product: windows
+  category: process_creation
+detection:
+  selection_image:
+    Image|endswith: \powershell.exe
+  selection_user:
+    User|contains: admin
+  condition: selection_image and selection_user
+fields:
+  - Image
+  - CommandLine
+falsepositives:
+  - Admin automation
+level: high
+tags:
+  - attack.execution
+  - attack.t1059.001

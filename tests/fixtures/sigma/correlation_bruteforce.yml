@@ -1,0 +1,27 @@
+title: sshd failed password (base)
+name: sshd_failed_password
+id: 00000000-0000-0000-0000-000000000010
+logsource:
+  product: linux
+  service: sshd
+detection:
+  selection:
+    full_log|contains: Failed password
+  condition: selection
+level: low
+---
+title: SSH brute force (5 failures in 2 minutes)
+id: 00000000-0000-0000-0000-000000000011
+correlation:
+  type: event_count
+  rules:
+    - sshd_failed_password
+  group-by:
+    - src_ip
+  timespan: 2m
+  condition:
+    gte: 5
+level: high
+tags:
+  - attack.credential_access
+  - attack.t1110.001

@@ -27,6 +27,7 @@ dependencies = [
     "rich>=13.7",
     "pysigma>=0.11",
     "pysigma-backend-splunk>=1.1",
+    "pysigma-backend-elasticsearch>=1.1",
 ]
 
 [project.optional-dependencies]
@@ -43,12 +44,15 @@ ruletr = "rule_translator.cli:app"
 
 [project.entry-points."rule_translator.parsers"]
 wazuh = "rule_translator.parsers.wazuh.parser:WazuhParser"
+sigma = "rule_translator.parsers.sigma.parser:SigmaParser"
 
 [project.entry-points."rule_translator.emitters"]
 sigma = "rule_translator.emitters.sigma.emitter:SigmaEmitter"
 splunk = "rule_translator.emitters.splunk.pysigma_backend:SplunkEmitter"
 splunk-native = "rule_translator.emitters.splunk.native:SplunkNativeEmitter"
 splunk-savedsearches = "rule_translator.emitters.splunk.savedsearches:SplunkSavedsearchesEmitter"
+elastic = "rule_translator.emitters.elastic.kql:ElasticEmitter"
+elastic-native = "rule_translator.emitters.elastic.native_eql:NativeEQLEmitter"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/rule_translator"]

@@ -42,17 +42,23 @@ def register_emitter(cls: type["BaseEmitter"]) -> type["BaseEmitter"]:
 
 def _register_builtins() -> None:
     # Imported here so the registry module itself has no hard cycle.
+    from rule_translator.emitters.elastic.kql import ElasticEmitter
+    from rule_translator.emitters.elastic.native_eql import NativeEQLEmitter
     from rule_translator.emitters.sigma.emitter import SigmaEmitter
     from rule_translator.emitters.splunk.native import SplunkNativeEmitter
     from rule_translator.emitters.splunk.pysigma_backend import SplunkEmitter
     from rule_translator.emitters.splunk.savedsearches import SplunkSavedsearchesEmitter
+    from rule_translator.parsers.sigma.parser import SigmaParser
     from rule_translator.parsers.wazuh.parser import WazuhParser
 
     register_parser(WazuhParser)
+    register_parser(SigmaParser)
     register_emitter(SigmaEmitter)
     register_emitter(SplunkEmitter)
     register_emitter(SplunkNativeEmitter)
     register_emitter(SplunkSavedsearchesEmitter)
+    register_emitter(ElasticEmitter)
+    register_emitter(NativeEQLEmitter)
 
 
 def _load_entry_points() -> None:

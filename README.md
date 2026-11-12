@@ -3,11 +3,14 @@
 Translate detection rules between SIEM/EDR formats through a canonical
 Intermediate Representation.
 
-- Current source formats: **Wazuh XML**
-- Current target formats: **Sigma YAML**, **Splunk SPL** (via pySigma and
-  a native correlation emitter)
-- Planned: Sigma (parser), Elastic KQL/EQL, Sentinel KQL, QRadar AQL,
-  Chronicle YARA-L.
+- Current source formats: **Wazuh XML**, **Sigma YAML** (incl.
+  correlation rules)
+- Current target formats: **Sigma YAML**, **Splunk SPL** (pySigma + native
+  correlation), **Splunk savedsearches.conf**, **Elastic KQL / EQL**
+  (pySigma Elasticsearch backend + native EQL ``sequence``/``sample``
+  + threshold-rule hints)
+- Planned: Sentinel KQL, QRadar AQL, Chronicle YARA-L, Elastic
+  detection-rules TOML parser.
 
 ## Architecture
 
@@ -51,6 +54,13 @@ ruletr convert rules/ --from wazuh --to splunk --map mappings/wazuh_to_cim.yml -
 # Emit a single savedsearches.conf (stanzas, disabled by default)
 ruletr convert rules/ --from wazuh --to splunk-savedsearches \
     --map mappings/wazuh_to_cim.yml -o out/
+
+# Translate Sigma YAML rules into Elastic KQL / EQL
+ruletr convert sigma_rules/ --from sigma --to elastic -o out/
+
+# Convert Wazuh → Sigma then run that Sigma through the verify harness
+ruletr convert rules/foo.xml --from wazuh --to sigma -o out/
+ruletr verify out/foo__12345.yml events.jsonl expected.json
 
 # Verify an emitted Sigma rule against a synthetic event stream
 ruletr verify out/sshd_bruteforce__99002.sigma.yml events.jsonl expected.json
@@ -99,7 +109,10 @@ default.
   opt-in tumbling-window mode (`SplunkNativeEmitter(window_mode="tumbling")`)
   with APPROXIMATE labelling; `temporal_ordered` cascading-streamstats
   SPL (callers supply `related_predicates`).
-- Phase 4 — Sigma and Elastic parsers; Elastic/KQL as a second target.
+- **Phase 4 ✓** — Sigma parser (single rule + correlation rule with
+  inner-selection inlining), Elastic target via pySigma +
+  `pysigma-backend-elasticsearch`, native EQL emitter for correlation
+  (`sequence` / `sample` / threshold-rule config comments).
 
 ## License
 
