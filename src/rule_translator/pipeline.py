@@ -50,11 +50,16 @@ def convert_path(
     target: str,
     mapping_path: Path | None = None,
     namespace: str | None = None,
+    exclusive: bool = False,
 ) -> ConversionReport:
     if namespace is not None:
         namespace = validate_namespace(namespace)
 
     parser = get_parser(source)
+    if exclusive:
+        if not hasattr(parser, "exclusive"):
+            raise ValueError(f"--exclusive is not supported for source format {source!r}")
+        parser.exclusive = True
     emitter = get_emitter(target)
     if hasattr(emitter, "namespace"):
         emitter.namespace = namespace  # type: ignore[attr-defined]
@@ -74,6 +79,11 @@ def convert_path(
     if fieldmap is None:
         report.global_warnings.append(
             "no field mapping applied; emitted queries use raw source field names"
+        )
+    if exclusive:
+        report.global_warnings.append(
+            "exclusive mode: children and earlier siblings under the same parent are "
+            "excluded; precedence between root-level rules is not modelled"
         )
 
     files = _iter_source_files(input_path, parser.file_patterns)

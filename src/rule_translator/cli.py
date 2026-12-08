@@ -39,6 +39,16 @@ def convert_cmd(
             "to avoid collisions with other imported rulesets. Must match ^[a-z0-9_-]{1,32}$.",
         ),
     ] = None,
+    exclusive: Annotated[
+        bool,
+        typer.Option(
+            "--exclusive",
+            help="Wazuh only: reproduce Wazuh's one-rule-per-event attribution. Each "
+            "query also excludes events that a child rule or an earlier sibling under "
+            "the same parent would take. Use for migrations (no duplicate alerts) and "
+            "rule-by-rule comparison with Wazuh.",
+        ),
+    ] = False,
 ) -> None:
     """Convert one or more rule files."""
     try:
@@ -49,6 +59,7 @@ def convert_cmd(
             target=target,
             mapping_path=mapping,
             namespace=namespace,
+            exclusive=exclusive,
         )
     except ValueError as exc:
         _console.print(f"[red]error:[/red] {exc}")

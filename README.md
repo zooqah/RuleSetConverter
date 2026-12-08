@@ -81,7 +81,20 @@ ruletr convert customer_b/ --to splunk-savedsearches --namespace customer-b -o o
 #   no collisions even if both packs have the same rule titles
 ```
 
-### 6. "Prove the generated rule still catches the right events."
+### 6. "Migrate Wazuh rules without duplicate alerts."
+```bash
+ruletr convert rules/ --from wazuh --to splunk --exclusive \
+    --map mappings/wazuh_json.yml -o out/
+```
+Wazuh gives every event to exactly one rule (the deepest matching child,
+the first matching sibling). By default each translated query is
+independent, so one event can match a parent and its child. With
+`--exclusive` each query also excludes events a child rule or an earlier
+sibling would take, reproducing Wazuh's attribution. Queries get longer;
+siblings that cannot be expressed exactly (stateful correlation rules,
+relaxed anchors) are listed in the report instead of excluded.
+
+### 7. "Prove the generated rule still catches the right events."
 ```bash
 ruletr convert sshd_rules.xml --from wazuh --to sigma -o out/
 ruletr verify out/sshd_rules__99002.yml events.jsonl expected.json
@@ -132,7 +145,8 @@ Against the official Wazuh v4.14.6 upstream ruleset (168 files, **4504 rules**):
 | Target                | exact | approximate | unsupported | malformed files |
 |-----------------------|------:|------------:|------------:|----------------:|
 | → Sigma YAML          |  1814 |        2660 |          30 |               1 |
-| → Splunk SPL          |  1809 |        2661 |          34 |               1 |
+| → Splunk SPL          |  1811 |        2655 |          38 |               1 |
+| → Splunk SPL `--exclusive` | 1402 |   3062 |          40 |               1 |
 
 These labels are deliberately conservative: a rule is only `exact` when
 nothing in the source rule (or in any of its `if_sid` ancestors) was
