@@ -23,7 +23,7 @@ def apply_mapping(rule: Rule, fieldmap: FieldMap) -> tuple[Rule, list[str]]:
     for sel_name, sel in rule.detection.selections.items():
         new_matches: list[FieldMatch] = []
         for m in sel.matches:
-            if m.field not in fieldmap.fields and m.field != "_wazuh_chain":
+            if not fieldmap.knows(m.field) and m.field != "_wazuh_chain":
                 unmapped.append(m.field)
             new_field = fieldmap.resolve(m.field)
             new_matches.append(m.model_copy(update={"field": new_field}))
@@ -35,7 +35,7 @@ def apply_mapping(rule: Rule, fieldmap: FieldMap) -> tuple[Rule, list[str]]:
     if rule.correlation is not None:
         new_group_by: list[str] = []
         for g in rule.correlation.group_by:
-            if g not in fieldmap.group_by and g not in fieldmap.fields:
+            if g not in fieldmap.group_by and not fieldmap.knows(g):
                 unmapped.append(g)
             new_group_by.append(fieldmap.resolve_group_by(g))
         new_correlation = rule.correlation.model_copy(update={"group_by": new_group_by})

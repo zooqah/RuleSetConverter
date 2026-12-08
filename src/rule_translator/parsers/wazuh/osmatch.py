@@ -49,10 +49,18 @@ def _split_alternatives(pattern: str) -> list[str]:
     return pattern.split("|")
 
 
-def translate_osmatch(pattern: str, target_field: str, negated: bool) -> OsMatchResult:
-    """Translate one OS_Match pattern into a single IR ``FieldMatch``."""
+def translate_osmatch(
+    pattern: str, target_field: str, negated: bool, exact_anchors: bool = False
+) -> OsMatchResult:
+    """Translate one OS_Match pattern into a single IR ``FieldMatch``.
+
+    ``exact_anchors``: the target is a decoded field holding just the value
+    (``program_name``, ``id``, ``status`` …), so ``^`` is exact there. For
+    ``full_log`` (default) start anchors are relaxed, see module docstring.
+    """
     notes: list[str] = []
-    text = pattern.strip()
+    # Spaces are significant in OS_Match ("INFO: "), only trim XML line breaks.
+    text = pattern.strip("\r\n\t")
 
     if text.startswith("!"):
         negated = not negated
@@ -85,33 +93,47 @@ def translate_osmatch(pattern: str, target_field: str, negated: bool) -> OsMatch
     if not parsed:
         return OsMatchResult(match=None, approximations=notes)
 
+    if exact_anchors:
+        return _exact(parsed, target_field, negated, notes)
+
     if any(k in ("start", "exact") for k, _ in parsed):
         notes.append(
             "OS_Match start anchor '^' relaxed to 'contains': Wazuh anchors to the "
             "pre-decoded message, which full_log does not isolate"
         )
 
-    kinds = {k for k, _ in parsed}
     # Relaxed kinds: start → contains, exact → end.
     relaxed = [("contains" if k == "start" else "end" if k == "exact" else k, v) for k, v in parsed]
-    relaxed_kinds = {k for k, _ in relaxed}
+    return _exact(relaxed, target_field, negated, notes)
 
-    if len(relaxed_kinds) == 1:
-        kind = relaxed_kinds.pop()
-        modifier = Modifier.CONTAINS if kind == "contains" else Modifier.ENDSWITH
+
+_MODIFIER = {
+    "contains": Modifier.CONTAINS,
+    "start": Modifier.STARTSWITH,
+    "end": Modifier.ENDSWITH,
+    "exact": Modifier.EQUALS,
+}
+
+
+def _exact(
+    parsed: list[tuple[str, str]], target_field: str, negated: bool, notes: list[str]
+) -> OsMatchResult:
+    kinds = {k for k, _ in parsed}
+    if len(kinds) == 1:
         return OsMatchResult(
             match=FieldMatch(
                 field=target_field,
-                modifiers=[modifier],
-                values=[v for _, v in relaxed],
+                modifiers=[_MODIFIER[kinds.pop()]],
+                values=[v for _, v in parsed],
                 negated=negated,
             ),
             approximations=notes,
         )
-
     # Mixed kinds (e.g. "^Accepted|authenticated.$") → one regex.
-    del kinds
-    parts = [re.escape(v) + ("$" if k == "end" else "") for k, v in relaxed]
+    parts = [
+        ("^" if k in ("start", "exact") else "") + re.escape(v) + ("$" if k in ("end", "exact") else "")
+        for k, v in parsed
+    ]
     regex = ("(?i)" if CASE_INSENSITIVE else "") + "(?:" + "|".join(parts) + ")"
     return OsMatchResult(
         match=FieldMatch(

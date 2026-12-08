@@ -14,6 +14,8 @@ File shape::
       ...
     group_by:               # optional — overrides for correlation keys
       src_ip: src
+    prefixes:               # optional — longest-prefix rewrite for fields
+      "win.": "data.win."   #   not listed in ``fields`` (dynamic names)
 
 Resolution rules:
 
@@ -40,9 +42,22 @@ class FieldMap(BaseModel):
     target: str
     fields: dict[str, str] = Field(default_factory=dict)
     group_by: dict[str, str] = Field(default_factory=dict)
+    prefixes: dict[str, str] = Field(default_factory=dict)
+
+    def _prefix_for(self, field: str) -> str | None:
+        matches = [p for p in self.prefixes if field.startswith(p)]
+        return max(matches, key=len) if matches else None
+
+    def knows(self, field: str) -> bool:
+        return field in self.fields or self._prefix_for(field) is not None
 
     def resolve(self, field: str) -> str:
-        return self.fields.get(field, field)
+        if field in self.fields:
+            return self.fields[field]
+        prefix = self._prefix_for(field)
+        if prefix is not None:
+            return self.prefixes[prefix] + field[len(prefix):]
+        return field
 
     def resolve_group_by(self, field: str) -> str:
         return self.group_by.get(field, self.resolve(field))
@@ -68,12 +83,14 @@ def _load_with_stack(path: Path, stack: tuple[Path, ...]) -> FieldMap:
 
     merged_fields: dict[str, str] = {}
     merged_group_by: dict[str, str] = {}
+    merged_prefixes: dict[str, str] = {}
 
     for parent_ref in extends:
         parent_path = (path.parent / parent_ref).resolve()
         parent = _load_with_stack(parent_path, stack=(*stack, path))
         merged_fields.update(parent.fields)
         merged_group_by.update(parent.group_by)
+        merged_prefixes.update(parent.prefixes)
 
     # Child takes precedence.
     own_fields = raw.get("fields") or {}
@@ -87,6 +104,8 @@ def _load_with_stack(path: Path, stack: tuple[Path, ...]) -> FieldMap:
     # terminal values for their keys and will not be followed further.
     raw["fields"] = _collapse_chains(merged_fields, own_fields)
     raw["group_by"] = _collapse_chains(merged_group_by, own_group_by)
+    merged_prefixes.update(raw.get("prefixes") or {})
+    raw["prefixes"] = merged_prefixes
 
     return FieldMap.model_validate(raw)
 
