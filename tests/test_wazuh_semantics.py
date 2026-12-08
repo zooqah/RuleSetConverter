@@ -410,3 +410,155 @@ def test_trailing_space_in_match_is_kept(tmp_path: Path) -> None:
         99600,
     )
     assert _sel_terms(rule) == [[("full_log", ["zzqq "])]]
+
+
+# ---------------------------------------------------------------------------
+# --exclusive: Wazuh one-rule-per-event attribution
+# ---------------------------------------------------------------------------
+# Lab shape (sshd, Wazuh 4.14.6): 5700 root, children in file order 5710
+# ("invalid user") then 5716 ("Failed"); 5760 is a child of 5716. Wazuh
+# attributed "Failed password for invalid user" to 5710 and "Failed
+# password for root" to 5760; 5716 got nothing.
+_SSHD_TREE = (
+    '<rule id="99700" level="0"><decoded_as>sshd</decoded_as><description>root</description></rule>'
+    '<rule id="99710" level="5"><if_sid>99700</if_sid><match>illegal user|invalid user</match>'
+    "<description>5710</description></rule>"
+    '<rule id="99716" level="5"><if_sid>99700</if_sid><match>Failed|error: PAM: Authentication</match>'
+    "<description>5716</description></rule>"
+    '<rule id="99760" level="5"><if_sid>99700,99716</if_sid>'
+    "<match>Failed password|Failed keyboard</match><description>5760</description></rule>"
+)
+
+
+def _exclusive_rule(tmp_path: Path, rule_id: int):
+    parser = WazuhParser(exclusive=True)
+    path = _write(tmp_path, _SSHD_TREE)
+    parser.prepare([path])
+    return next(r for r in parser.parse(path).rules if r.source_meta["rule_id"] == rule_id)
+
+
+def _eval(rule, event: dict) -> bool:
+    """Tiny evaluator for the IR condition, enough for these tests."""
+    import re as _re
+
+    def match(m) -> bool:
+        val = event
+        for part in m.field.split("."):
+            val = val.get(part, {}) if isinstance(val, dict) else {}
+        val = val if isinstance(val, str) else ""
+        hit = False
+        for v in m.values:
+            if Modifier.CONTAINS in m.modifiers:
+                hit |= str(v).lower() in val.lower()
+            elif Modifier.EQUALS in m.modifiers:
+                hit |= str(v).lower() == val.lower()
+            elif Modifier.RE in m.modifiers:
+                hit |= _re.search(str(v), val) is not None
+        return hit != m.negated
+
+    env = {n: all(match(m) for m in s.matches) for n, s in rule.detection.selections.items()}
+    expr = _re.sub(r"[A-Za-z_][A-Za-z0-9_]*", lambda t: t.group(0) if t.group(0) in
+                   ("and", "or", "not") else str(env[t.group(0)]), rule.detection.condition)
+    return bool(eval(expr, {"__builtins__": {}}, {}))
+
+
+_INVALID = {"decoder": {"name": "sshd"}, "full_log": "sshd[1]: Failed password for invalid user x"}
+_ROOT = {"decoder": {"name": "sshd"}, "full_log": "sshd[1]: Failed password for root"}
+_PAM = {"decoder": {"name": "sshd"}, "full_log": "sshd[1]: error: PAM: Authentication failure"}
+
+
+def test_exclusive_attribution_matches_wazuh(tmp_path: Path) -> None:
+    r5710 = _exclusive_rule(tmp_path, 99710)
+    r5716 = _exclusive_rule(tmp_path, 99716)
+    r5760 = _exclusive_rule(tmp_path, 99760)
+    owner = {
+        "invalid": [r.source_meta["rule_id"] for r in (r5710, r5716, r5760) if _eval(r, _INVALID)],
+        "root": [r.source_meta["rule_id"] for r in (r5710, r5716, r5760) if _eval(r, _ROOT)],
+        "pam": [r.source_meta["rule_id"] for r in (r5710, r5716, r5760) if _eval(r, _PAM)],
+    }
+    assert owner == {"invalid": [99710], "root": [99760], "pam": [99716]}
+
+
+def test_independent_mode_unchanged(tmp_path: Path) -> None:
+    parser = WazuhParser()
+    path = _write(tmp_path, _SSHD_TREE)
+    parser.prepare([path])
+    r5716 = next(r for r in parser.parse(path).rules if r.source_meta["rule_id"] == 99716)
+    assert _eval(r5716, _INVALID) and _eval(r5716, _ROOT) and _eval(r5716, _PAM)
+
+
+def test_exclusive_skips_stateful_children_with_note(tmp_path: Path) -> None:
+    parser = WazuhParser(exclusive=True)
+    path = _write(
+        tmp_path,
+        '<rule id="99800" level="5"><match>Failed</match><description>p</description></rule>'
+        '<rule id="99801" level="10" frequency="5" timeframe="60">'
+        "<if_matched_sid>99800</if_matched_sid><description>c</description></rule>",
+    )
+    parser.prepare([path])
+    p = next(r for r in parser.parse(path).rules if r.source_meta["rule_id"] == 99800)
+    assert p.detection.condition == "selection"
+    assert any("99801 is stateful" in n for n in p.approximations)
+
+
+def test_cli_exclusive_flag(tmp_path: Path) -> None:
+    rep = convert_path(_write(tmp_path, _SSHD_TREE), tmp_path / "out", "wazuh", "splunk",
+                       exclusive=True)
+    spl = Path(next(r.output_path for r in rep.rules if r.output_path.endswith("99716.spl"))).read_text()
+    assert "NOT" in spl and "invalid user" in spl and "Failed password" in spl
+    assert any("exclusive mode" in w for w in rep.global_warnings)
+
+
+def test_exclusive_rejected_for_other_sources(tmp_path: Path, wazuh_fixtures_dir: Path) -> None:
+    import pytest
+
+    sigma = Path(__file__).parent / "fixtures" / "sigma" / "simple_process_create.yml"
+    with pytest.raises(ValueError, match="not supported"):
+        convert_path(sigma, tmp_path / "out", "sigma", "splunk", exclusive=True)
+
+
+# ---------------------------------------------------------------------------
+# Native | where mode + regex validation + fidelity never raised
+# ---------------------------------------------------------------------------
+def _ir_rule(condition: str, selections: dict):
+    from rule_translator.ir import Detection, FieldMatch, LogSource, Rule, Selection
+
+    return Rule(
+        id="5b2b6d36-9d9f-4b3b-9a3e-0c8a7d4f2a11", title="t", source_format="wazuh",
+        logsource=LogSource(product="linux"),
+        detection=Detection(
+            condition=condition,
+            selections={
+                n: Selection(name=n, matches=[FieldMatch(**m) for m in ms])
+                for n, ms in selections.items()
+            },
+        ),
+    )
+
+
+def test_native_where_mode_for_regex_in_or() -> None:
+    rule = _ir_rule(
+        "a or (b and not c)",
+        {
+            "a": [{"field": "full_log", "modifiers": [Modifier.RE], "values": ["user \\S+ from"]}],
+            "b": [{"field": "decoder.name", "modifiers": [Modifier.EQUALS], "values": ["sshd"]}],
+            "c": [{"field": "data.srcip", "modifiers": [Modifier.CIDR], "values": ["10.0.0.0/8"]}],
+        },
+    )
+    spl = SplunkNativeEmitter().emit(rule).output
+    assert spl.startswith("*\n| where ")
+    assert 'match(coalesce(full_log, ""), "user \\\\S+ from")' in spl
+    assert "match(coalesce('decoder.name', \"\"), \"(?i)^sshd$\")" in spl
+    assert 'NOT cidrmatch("10.0.0.0/8", coalesce(\'data.srcip\', ""))' in spl
+
+
+def test_invalid_pcre_is_unsupported_not_approximate() -> None:
+    # OS_Regex '\p' (punctuation class) is not valid PCRE.
+    rule = _ir_rule(
+        "s",
+        {"s": [{"field": "full_log", "modifiers": [Modifier.RE], "values": ["ID:\\s+\\p*S-1"]}]},
+    )
+    for emitter in (SplunkNativeEmitter(), SplunkEmitter()):
+        res = emitter.emit(rule)
+        assert res.fidelity == Fidelity.UNSUPPORTED
+        assert res.output == ""

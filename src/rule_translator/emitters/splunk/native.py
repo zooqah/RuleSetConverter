@@ -152,6 +152,85 @@ def _has_regex_in_complex_condition(rule: Rule) -> bool:
     return any(_is_regex(m) for sel in rule.detection.selections.values() for m in sel.matches)
 
 
+def _invalid_regexes(rule: Rule) -> list[tuple[str, str]]:
+    """Regex values that do not compile. Python's ``re`` is close enough to
+    PCRE to catch the OS_Regex constructs Splunk rejects (``\\p``, ``^+``)."""
+    bad: list[tuple[str, str]] = []
+    for sel in rule.detection.selections.values():
+        for m in sel.matches:
+            if not _is_regex(m):
+                continue
+            for v in m.values:
+                try:
+                    re.compile(str(v))
+                except re.error as exc:
+                    bad.append((str(v), str(exc)))
+    return bad
+
+
+# ---------------------------------------------------------------------------
+# ``| where`` mode: any condition shape, regex anywhere.
+# ---------------------------------------------------------------------------
+_EVAL_SAFE_FIELD = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def _eval_field(name: str) -> str:
+    """Field reference inside eval/where (quote dotted names)."""
+    if _EVAL_SAFE_FIELD.match(name):
+        return name
+    return "'" + name.replace("'", "\\'") + "'"
+
+
+def _value_predicate(m: FieldMatch, v: object) -> str:
+    # coalesce: a missing field must make match() false, not NULL, or
+    # NOT(...) would silently drop the event too.
+    val = f'coalesce({_eval_field(m.field)}, "")'
+    mods = set(m.modifiers)
+    lit = re.escape(str(v))
+    if Modifier.RE in mods:
+        return f'match({val}, "{_escape(v)}")'
+    if Modifier.CIDR in mods:
+        return f'cidrmatch("{_escape(v)}", {val})'
+    if Modifier.CONTAINS in mods:
+        return f'match({val}, "{_escape("(?i)" + lit)}")'
+    if Modifier.STARTSWITH in mods:
+        return f'match({val}, "{_escape("(?i)^" + lit)}")'
+    if Modifier.ENDSWITH in mods:
+        return f'match({val}, "{_escape("(?i)" + lit + "$")}")'
+    for mod, op in ((Modifier.GT, ">"), (Modifier.GTE, ">="), (Modifier.LT, "<"), (Modifier.LTE, "<=")):
+        if mod in mods:
+            return f"tonumber({_eval_field(m.field)}) {op} {_quote(v)}"
+    # equality: Splunk search equality is case-insensitive, keep that.
+    return f'match({val}, "{_escape("(?i)^" + lit + "$")}")'
+
+
+def _match_to_where(m: FieldMatch) -> str:
+    preds = [_value_predicate(m, v) for v in m.values]
+    expr = preds[0] if len(preds) == 1 else "(" + " OR ".join(preds) + ")"
+    return f"NOT {expr}" if m.negated else expr
+
+
+def _selection_to_where(selection: Selection) -> str:
+    parts = [_match_to_where(m) for m in selection.matches]
+    return parts[0] if len(parts) == 1 else "(" + " AND ".join(parts) + ")"
+
+
+def _condition_to_where(detection_condition: str, selections: dict[str, Selection]) -> str:
+    tokens = re.findall(r"\(|\)|\bnot\b|\band\b|\bor\b|[A-Za-z0-9_\*]+", detection_condition)
+    parts: list[str] = []
+    for tok in tokens:
+        low = tok.lower()
+        if low in ("and", "or", "not"):
+            parts.append(low.upper())
+        elif tok in selections:
+            parts.append(_selection_to_where(selections[tok]))
+        elif tok in "()":
+            parts.append(tok)
+        else:
+            raise ValueError(f"unsupported condition token {tok!r}")
+    return " ".join(parts).replace("( ", "(").replace(" )", ")")
+
+
 class SplunkNativeEmitter(BaseEmitter):
     name: ClassVar[str] = "splunk-native"
     output_format: ClassVar[str] = "spl"
@@ -166,7 +245,8 @@ class SplunkNativeEmitter(BaseEmitter):
         self._related: dict[str, str] = dict(related_predicates or {})
 
     def emit(self, rule: Rule) -> EmitResult:
-        if _has_regex_in_complex_condition(rule):
+        invalid = _invalid_regexes(rule)
+        if invalid:
             return EmitResult(
                 rule_id=rule.id,
                 source_format=rule.source_format,
@@ -174,12 +254,21 @@ class SplunkNativeEmitter(BaseEmitter):
                 output="",
                 fidelity=Fidelity.UNSUPPORTED,
                 notes=[
-                    "native emitter: regex inside a multi-selection condition is not "
-                    "supported yet (it cannot be placed inside a search expression)"
+                    f"regex {r!r} is not valid PCRE ({err}); Splunk would reject the "
+                    "query. Likely OS_Regex syntax that needs translation."
+                    for r, err in invalid
                 ],
                 unmapped_fields=[],
             )
-        base_search = _condition_to_spl(rule.detection.condition, rule.detection.selections)
+        where_notes: list[str] = []
+        if _has_regex_in_complex_condition(rule):
+            # A regex cannot sit inside a search expression (OR / NOT
+            # groups), so evaluate the whole condition with | where.
+            expr = _condition_to_where(rule.detection.condition, rule.detection.selections)
+            base_search = f"*\n| where {expr}"
+            where_notes.append("condition evaluated with | where (regex inside OR/NOT)")
+        else:
+            base_search = _condition_to_spl(rule.detection.condition, rule.detection.selections)
 
         if rule.correlation is None:
             return EmitResult(
@@ -188,11 +277,12 @@ class SplunkNativeEmitter(BaseEmitter):
                 target_format="splunk",
                 output=base_search,
                 fidelity=Fidelity.EXACT,
-                notes=[],
+                notes=where_notes,
                 unmapped_fields=[],
             )
 
         spl, fidelity, notes = self._correlation_to_spl(rule, rule.correlation, base_search)
+        notes = [*where_notes, *notes]
         return EmitResult(
             rule_id=rule.id,
             source_format=rule.source_format,

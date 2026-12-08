@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+from dataclasses import dataclass, field
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
@@ -96,6 +97,23 @@ _PRIMITIVE_MATCH_TAGS = (
 _MAX_ALTERNATIVES = 16
 
 _VAR_REF = re.compile(r"\$([A-Za-z_][A-Za-z0-9_]*)")
+
+# Rule attributes / elements that make a rule stateful (it only matches
+# once a count / earlier event is reached), so it cannot be expressed as a
+# per-event exclusion predicate.
+_STATEFUL_TAGS = ("if_matched_sid", "if_matched_group", "frequency", "timeframe")
+
+
+@dataclass
+class _Alt:
+    """One OR-alternative of a flattened predicate.
+
+    ``pos`` terms are ANDed. Each entry of ``neg`` is (rule id, terms): the
+    event must NOT match that rule's terms (``--exclusive`` mode).
+    """
+
+    pos: list[FieldMatch] = field(default_factory=list)
+    neg: list[tuple[int, list[FieldMatch]]] = field(default_factory=list)
 
 # Child elements whose semantics the parser fully understands (match logic
 # or correlation) or that carry metadata only. Anything else inside a
@@ -160,10 +178,19 @@ class WazuhParser(BaseParser):
     name = "wazuh"
     file_patterns = ("*.xml",)
 
-    def __init__(self) -> None:
+    def __init__(self, exclusive: bool = False) -> None:
+        # ``exclusive``: reproduce Wazuh's one-rule-per-event attribution.
+        # A rule's query additionally excludes events that one of its
+        # children (deepest match wins) or an earlier sibling under the
+        # same parent (first match wins) would take.
+        self.exclusive = exclusive
         self._roots: dict[Path, Any] = {}
         self._global_index: dict[int, Any] = {}
         self._global_vars: dict[str, str] = {}
+        self._children: dict[int, list[Any]] = {}
+        # id(rule element) → (terms or None, note); exclusion predicates are
+        # reused by every sibling / parent that needs them.
+        self._excl_cache: dict[int, tuple[list[FieldMatch] | None, str | None]] = {}
 
     def prepare(self, paths: list[Path]) -> list[str]:
         """Pre-pass over the whole batch.
@@ -188,6 +215,7 @@ class WazuhParser(BaseParser):
         for root in roots:
             _expand_vars(root, self._global_vars)
         self._global_index = build_rule_index(roots)
+        self._children = build_children(roots)
         return warnings
 
     def parse(self, path: Path) -> ParseResult:
@@ -196,6 +224,8 @@ class WazuhParser(BaseParser):
             root = load_wazuh_xml(path)
             _expand_vars(root, {**self._global_vars, **_collect_vars(root)})
         rule_index = {**self._global_index, **build_rule_index([root])}
+        if not self._children:
+            self._children = build_children([root])
 
         result = ParseResult(source_path=str(path))
 
@@ -239,7 +269,8 @@ class WazuhParser(BaseParser):
 
         # if_matched_sid rules usually have no own match terms; Wazuh counts
         # events that matched the referenced parent, so inline the parent's
-        # (flattened) predicate.
+        # (flattened) predicate. In exclusive mode that is the predicate of
+        # events *attributed* to the parent, including its child exclusions.
         ims_el = rule_el.find("if_matched_sid")
         if (
             ims_el is not None
@@ -249,17 +280,31 @@ class WazuhParser(BaseParser):
             parent = rule_index.get(int(_text(ims_el)))
             if parent is not None:
                 parent_alts = self._flatten(parent, rule_index, approximations, set())
+                if self.exclusive:
+                    parent_alts = self._with_child_exclusions(
+                        parent, parent_alts, approximations, skip=rule_el
+                    )
                 alternatives = _combine(parent_alts, alternatives, approximations)
 
-        alternatives = [a for a in alternatives if a] or [[]]
+        if self.exclusive:
+            alternatives = self._with_child_exclusions(rule_el, alternatives, approximations)
+
+        alternatives = [a for a in alternatives if a.pos] or [_Alt()]
         selections: dict[str, Selection] = {}
-        if len(alternatives) == 1 and alternatives[0]:
-            selections["selection"] = Selection(name="selection", matches=alternatives[0])
-            condition = "selection"
-        elif len(alternatives) > 1:
+        if alternatives[0].pos:
+            terms: list[str] = []
+            single = len(alternatives) == 1
             for i, alt in enumerate(alternatives, start=1):
-                selections[f"alt_{i}"] = Selection(name=f"alt_{i}", matches=alt)
-            condition = " or ".join(selections)
+                base = "selection" if single else f"alt_{i}"
+                selections[base] = Selection(name=base, matches=alt.pos)
+                parts = [base]
+                for rid, neg_terms in alt.neg:
+                    name = f"{base}_ex_{rid}"
+                    selections[name] = Selection(name=name, matches=neg_terms)
+                    parts.append(f"not {name}")
+                expr = " and ".join(parts)
+                terms.append(expr if single or len(parts) == 1 else f"({expr})")
+            condition = " or ".join(terms)
         else:
             unsupported.append(
                 "rule has no translatable match terms (neither its own nor via its "
@@ -347,14 +392,15 @@ class WazuhParser(BaseParser):
         index: dict[int, Any],
         notes: list[str],
         visiting: set[int],
-    ) -> list[list[FieldMatch]]:
+    ) -> list[_Alt]:
         """Return this rule's predicate as OR-alternatives of AND-terms,
-        including every if_sid ancestor."""
+        including every if_sid ancestor (and, in exclusive mode, the
+        earlier siblings it must not be beaten by at each level)."""
         own = self._matches_from_rule(rule_el, notes)
         rid = int(rule_el.get("id", "-1"))
         if rid in visiting:
             notes.append(f"if_sid cycle through rule {rid}; chain cut")
-            return [own]
+            return [_Alt(pos=own)]
 
         parent_ids: list[int] = []
         for el in rule_el.findall("if_sid"):
@@ -362,21 +408,76 @@ class WazuhParser(BaseParser):
                 if tok.isdigit():
                     parent_ids.append(int(tok))
         if not parent_ids:
-            return [own]
+            return [_Alt(pos=own)]
 
-        parent_alts: list[list[FieldMatch]] = []
+        parent_alts: list[_Alt] = []
         for pid in parent_ids:
             parent = index.get(pid)
             if parent is None:
                 notes.append(
                     f"if_sid parent {pid} not found; its conditions are missing from the query"
                 )
-                parent_alts.append([])
+                parent_alts.append(_Alt())
                 continue
             notes.extend(self._semantic_gaps(parent, is_self=False))
-            parent_alts.extend(self._flatten(parent, index, notes, visiting | {rid}))
+            sib_negs = self._earlier_sibling_exclusions(pid, rule_el, notes)
+            for alt in self._flatten(parent, index, notes, visiting | {rid}):
+                parent_alts.append(_Alt(pos=alt.pos, neg=[*alt.neg, *sib_negs]))
 
-        return _combine(parent_alts, [own], notes)
+        return _combine(parent_alts, [_Alt(pos=own)], notes)
+
+    # ------------------------------------------------------------------
+    # --exclusive helpers
+    # ------------------------------------------------------------------
+    def _exclusion_terms(
+        self, other: Any, why: str, notes: list[str]
+    ) -> list[FieldMatch] | None:
+        """Per-event predicate of ``other`` given that its parent matched,
+        or None if it cannot be expressed (then it is not excluded)."""
+        key = id(other)
+        if key not in self._excl_cache:
+            self._excl_cache[key] = self._compute_exclusion_terms(other)
+        terms, reason = self._excl_cache[key]
+        if reason is not None:
+            notes.append(f"exclusive: {why} {other.get('id')} {reason}; "
+                         "events it would take are not excluded")
+        return terms
+
+    def _compute_exclusion_terms(self, other: Any) -> tuple[list[FieldMatch] | None, str | None]:
+        if any(other.find(t) is not None for t in _STATEFUL_TAGS) or other.get("frequency"):
+            return None, "is stateful (frequency / if_matched_*)"
+        scratch: list[str] = []
+        terms = self._matches_from_rule(other, scratch)
+        if not terms or scratch or self._semantic_gaps(other, is_self=False):
+            return None, "cannot be expressed exactly"
+        return terms, None
+
+    def _earlier_sibling_exclusions(
+        self, parent_id: int, rule_el: Any, notes: list[str]
+    ) -> list[tuple[int, list[FieldMatch]]]:
+        if not self.exclusive:
+            return []
+        out: list[tuple[int, list[FieldMatch]]] = []
+        for sib in self._children.get(parent_id, []):
+            if sib is rule_el:
+                break
+            terms = self._exclusion_terms(sib, "earlier sibling", notes)
+            if terms is not None:
+                out.append((int(sib.get("id")), terms))
+        return out
+
+    def _with_child_exclusions(
+        self, rule_el: Any, alts: list[_Alt], notes: list[str], skip: Any = None
+    ) -> list[_Alt]:
+        rid = int(rule_el.get("id", "-1"))
+        negs: list[tuple[int, list[FieldMatch]]] = []
+        for child in self._children.get(rid, []):
+            if child is skip:
+                continue
+            terms = self._exclusion_terms(child, "child rule", notes)
+            if terms is not None:
+                negs.append((int(child.get("id")), terms))
+        return [_Alt(pos=a.pos, neg=_dedupe_negs([*a.neg, *negs])) for a in alts]
 
     def _matches_from_rule(self, rule_el: Any, notes: list[str]) -> list[FieldMatch]:
         out: list[FieldMatch] = []
@@ -729,18 +830,28 @@ class WazuhParser(BaseParser):
         return LogSource(product=product, service=service, category=category)
 
 
-def _combine(
-    left: list[list[FieldMatch]],
-    right: list[list[FieldMatch]],
-    notes: list[str],
-) -> list[list[FieldMatch]]:
+def _dedupe_negs(
+    negs: list[tuple[int, list[FieldMatch]]],
+) -> list[tuple[int, list[FieldMatch]]]:
+    seen: set[int] = set()
+    out = []
+    for rid, terms in negs:
+        if rid not in seen:
+            seen.add(rid)
+            out.append((rid, terms))
+    return out
+
+
+def _combine(left: list[_Alt], right: list[_Alt], notes: list[str]) -> list[_Alt]:
     """AND two predicates given as OR-alternatives (cross product)."""
-    combined: list[list[FieldMatch]] = []
+    combined: list[_Alt] = []
     seen: set[str] = set()
     for a in left:
         for b in right:
-            alt = [*a, *b]
-            key = repr([m.model_dump() for m in alt])
+            alt = _Alt(pos=[*a.pos, *b.pos], neg=_dedupe_negs([*a.neg, *b.neg]))
+            key = repr(
+                ([m.model_dump() for m in alt.pos], [rid for rid, _ in alt.neg])
+            )
             if key not in seen:
                 seen.add(key)
                 combined.append(alt)
@@ -749,8 +860,29 @@ def _combine(
             f"if_sid chain expands to {len(combined)} alternatives (> {_MAX_ALTERNATIVES}); "
             "parent conditions dropped, the query is broader than the Wazuh rule"
         )
-        return [b for b in right] or [[]]
+        return list(right) or [_Alt()]
     return combined
+
+
+def build_children(roots: list[Any]) -> dict[int, list[Any]]:
+    """Parent id → child rule elements, in Wazuh load order.
+
+    A rule is a child of every id in its ``if_sid`` and of its
+    ``if_matched_sid``; Wazuh evaluates children in this order and the
+    first one that matches takes the event.
+    """
+    children: dict[int, list[Any]] = {}
+    for root in roots:
+        for rule_el in root.iter("rule"):
+            parents: list[int] = []
+            for tag in ("if_sid", "if_matched_sid"):
+                for el in rule_el.findall(tag):
+                    parents.extend(
+                        int(t.strip()) for t in (el.text or "").split(",") if t.strip().isdigit()
+                    )
+            for pid in dict.fromkeys(parents):
+                children.setdefault(pid, []).append(rule_el)
+    return children
 
 
 def _collect_vars(root: Any) -> dict[str, str]:

@@ -105,11 +105,9 @@ class SplunkEmitter(BaseEmitter):
                 "used native emitter. The original regex/predicate is "
                 "passed through verbatim — review whether Splunk accepts it.",
             )
-            if has_correlation:
-                native_result.fidelity = native_result.fidelity
-            else:
-                # Non-correlation fallback: native matches semantics
-                # exactly, but regex dialect may still differ.
+            # Regex dialect may still differ → at most APPROXIMATE. Never
+            # *raise* the native emitter's verdict (UNSUPPORTED stays).
+            if native_result.fidelity == Fidelity.EXACT:
                 native_result.fidelity = Fidelity.APPROXIMATE
             native_result.sigma_yaml = sigma_yaml
             return native_result

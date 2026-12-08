@@ -34,6 +34,14 @@ from rule_translator.ir import (
 
 __all__ = ["SigmaEmitter"]
 
+# libyaml's C dumper is ~10x faster than the pure-Python one; large
+# --exclusive detections spend most of their time here.
+_DUMPER = getattr(yaml, "CSafeDumper", yaml.SafeDumper)
+
+
+def _dump(doc: Any, stream: Any = None) -> Any:
+    return yaml.dump(doc, stream, Dumper=_DUMPER, sort_keys=False, allow_unicode=True)
+
 
 _MODIFIER_SUFFIX: dict[Modifier, str] = {
     Modifier.EQUALS: "",
@@ -62,7 +70,7 @@ class SigmaEmitter(BaseEmitter):
 
         base_doc = self._build_base_doc(rule, notes)
         if rule.correlation is None:
-            output = yaml.safe_dump(base_doc, sort_keys=False, allow_unicode=True)
+            output = _dump(base_doc)
             return EmitResult(
                 rule_id=rule.id,
                 source_format=rule.source_format,
@@ -79,9 +87,9 @@ class SigmaEmitter(BaseEmitter):
         corr_doc = self._build_correlation_doc(rule, rule.correlation, inner_name, notes)
 
         buf = StringIO()
-        yaml.safe_dump(base_doc, buf, sort_keys=False, allow_unicode=True)
+        _dump(base_doc, buf)
         buf.write("---\n")
-        yaml.safe_dump(corr_doc, buf, sort_keys=False, allow_unicode=True)
+        _dump(corr_doc, buf)
         output = buf.getvalue()
 
         # Correlation translation is EXACT when we have a direct Sigma
