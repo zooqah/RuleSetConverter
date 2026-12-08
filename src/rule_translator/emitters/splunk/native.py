@@ -50,29 +50,34 @@ WindowMode = Literal["sliding", "tumbling"]
 _WHERE_OP = {"gt": ">", "gte": ">=", "lt": "<", "lte": "<=", "eq": "=="}
 
 
+def _escape(value: object) -> str:
+    """Escape a value for a double-quoted SPL string."""
+    return str(value).replace("\\", "\\\\").replace('"', '\\"')
+
+
 def _quote(value: object) -> str:
     if isinstance(value, bool):
         return "true" if value else "false"
     if isinstance(value, (int, float)):
         return str(value)
-    s = str(value).replace('"', r"\"")
-    return f'"{s}"'
+    return f'"{_escape(value)}"'
 
 
 def _match_to_spl(m: FieldMatch) -> str:
+    """Render a non-regex FieldMatch as a search-command predicate."""
     terms: list[str] = []
     mods = set(m.modifiers)
+    if Modifier.RE in mods:  # pragma: no cover - guarded by callers
+        raise ValueError("regex matches must be rendered with _regex_to_spl")
     for v in m.values:
-        if Modifier.RE in mods:
-            terms.append(f'{m.field}=* `# regex: {v}`')
-        elif Modifier.CIDR in mods:
+        if Modifier.CIDR in mods:
             terms.append(f"{m.field}={_quote(v)}")
         elif Modifier.CONTAINS in mods:
-            terms.append(f'{m.field}="*{v}*"')
+            terms.append(f'{m.field}="*{_escape(v)}*"')
         elif Modifier.STARTSWITH in mods:
-            terms.append(f'{m.field}="{v}*"')
+            terms.append(f'{m.field}="{_escape(v)}*"')
         elif Modifier.ENDSWITH in mods:
-            terms.append(f'{m.field}="*{v}"')
+            terms.append(f'{m.field}="*{_escape(v)}"')
         elif Modifier.GT in mods:
             terms.append(f"{m.field}>{_quote(v)}")
         elif Modifier.GTE in mods:
@@ -89,14 +94,39 @@ def _match_to_spl(m: FieldMatch) -> str:
     return f"({joined})" if len(terms) > 1 else joined
 
 
+def _regex_to_spl(m: FieldMatch) -> str:
+    """Render a regex FieldMatch as a ``| regex`` pipeline stage.
+
+    Multiple values are ORed, so they become one alternation.
+    """
+    values = [str(v) for v in m.values]
+    pattern = values[0] if len(values) == 1 else "|".join(f"(?:{v})" for v in values)
+    op = "!=" if m.negated else "="
+    return f'| regex {m.field}{op}"{_escape(pattern)}"'
+
+
+def _is_regex(m: FieldMatch) -> bool:
+    return Modifier.RE in m.modifiers
+
+
 def _selection_to_spl(selection: Selection) -> str:
+    if any(_is_regex(m) for m in selection.matches):  # pragma: no cover - guarded
+        raise ValueError("selection with regex must be rendered with _single_selection_to_spl")
     return " ".join(_match_to_spl(m) for m in selection.matches)
+
+
+def _single_selection_to_spl(selection: Selection) -> str:
+    """Search predicates first, then one ``| regex`` stage per regex match."""
+    plain = [m for m in selection.matches if not _is_regex(m)]
+    regexes = [m for m in selection.matches if _is_regex(m)]
+    head = " ".join(_match_to_spl(m) for m in plain) or "*"
+    return "\n".join([head, *(_regex_to_spl(m) for m in regexes)])
 
 
 def _condition_to_spl(detection_condition: str, selections: dict[str, Selection]) -> str:
     cond = detection_condition.strip()
     if cond in selections:
-        return _selection_to_spl(selections[cond])
+        return _single_selection_to_spl(selections[cond])
 
     tokens = re.findall(r"\(|\)|\bnot\b|\band\b|\bor\b|[A-Za-z0-9_\*]+", cond)
     parts: list[str] = []
@@ -115,6 +145,13 @@ def _condition_to_spl(detection_condition: str, selections: dict[str, Selection]
     return " ".join(parts)
 
 
+def _has_regex_in_complex_condition(rule: Rule) -> bool:
+    cond = rule.detection.condition.strip()
+    if cond in rule.detection.selections:
+        return False
+    return any(_is_regex(m) for sel in rule.detection.selections.values() for m in sel.matches)
+
+
 class SplunkNativeEmitter(BaseEmitter):
     name: ClassVar[str] = "splunk-native"
     output_format: ClassVar[str] = "spl"
@@ -129,6 +166,19 @@ class SplunkNativeEmitter(BaseEmitter):
         self._related: dict[str, str] = dict(related_predicates or {})
 
     def emit(self, rule: Rule) -> EmitResult:
+        if _has_regex_in_complex_condition(rule):
+            return EmitResult(
+                rule_id=rule.id,
+                source_format=rule.source_format,
+                target_format="splunk",
+                output="",
+                fidelity=Fidelity.UNSUPPORTED,
+                notes=[
+                    "native emitter: regex inside a multi-selection condition is not "
+                    "supported yet (it cannot be placed inside a search expression)"
+                ],
+                unmapped_fields=[],
+            )
         base_search = _condition_to_spl(rule.detection.condition, rule.detection.selections)
 
         if rule.correlation is None:

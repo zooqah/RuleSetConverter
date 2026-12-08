@@ -55,6 +55,23 @@ class SplunkEmitter(BaseEmitter):
 
         has_correlation = rule.correlation is not None
 
+        if has_correlation:
+            # pySigma-backend-splunk renders correlations as tumbling
+            # windows (``bin _time span=… | stats``), which miss bursts
+            # that straddle a bucket boundary. Wazuh correlates over a
+            # sliding window, which our native emitter reproduces with
+            # ``streamstats time_window=…``. Prefer the native path.
+            from rule_translator.emitters.splunk.native import SplunkNativeEmitter
+
+            native_result = SplunkNativeEmitter().emit(rule)
+            native_result.notes.insert(
+                0,
+                "correlation emitted natively (sliding streamstats window) instead of "
+                "pySigma's tumbling bin+stats",
+            )
+            native_result.sigma_yaml = sigma_yaml
+            return native_result
+
         try:
             from sigma.collection import SigmaCollection
         except ImportError as exc:  # pragma: no cover

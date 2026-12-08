@@ -13,6 +13,8 @@ marked and the ``Fidelity`` is downgraded by the caller as needed.
 """
 from __future__ import annotations
 
+import re
+import uuid
 from io import StringIO
 from typing import Any
 
@@ -151,9 +153,10 @@ class SigmaEmitter(BaseEmitter):
         doc["logsource"] = logsource
 
         detection: dict[str, Any] = {}
+        expansions: dict[str, str] = {}
         for sel_name, selection in rule.detection.selections.items():
-            detection[sel_name] = self._selection_to_sigma(selection, notes)
-        detection["condition"] = rule.detection.condition
+            expansions[sel_name] = self._add_selection(detection, sel_name, selection)
+        detection["condition"] = _rewrite_condition(rule.detection.condition, expansions)
         if rule.detection.timeframe is not None:
             detection["timeframe"] = _timedelta_to_sigma(rule.detection.timeframe)
         doc["detection"] = detection
@@ -168,33 +171,52 @@ class SigmaEmitter(BaseEmitter):
             doc["tags"] = list(rule.tags)
         return doc
 
-    def _selection_to_sigma(self, selection: Selection, notes: list[str]) -> dict[str, Any]:
-        """Render a Selection as a Sigma selection mapping.
+    def _add_selection(
+        self, detection: dict[str, Any], sel_name: str, selection: Selection
+    ) -> str:
+        """Render one IR selection into one or more Sigma selections.
 
-        Combines matches for the same field into a single key when possible;
-        when modifiers differ across values for one field, splits into
-        per-modifier keys (Sigma allows only one modifier chain per key).
+        IR semantics: every FieldMatch in a selection is ANDed, values
+        inside one FieldMatch are ORed, ``negated`` inverts one match.
+
+        Sigma cannot hold two keys with the same field+modifier chain in
+        one mapping (merging them would turn AND into OR), and has no
+        per-key negation. So positive matches are packed into as few
+        selections as possible without key clashes, each negated match
+        goes into its own ``<sel>_not_<n>`` selection, and the returned
+        expression replaces ``sel_name`` in the condition.
         """
-        out: dict[str, Any] = {}
-        # Group by (field, tuple(modifiers), negated, all_of)
+        positives: list[dict[str, Any]] = []
+        negatives: list[dict[str, Any]] = []
         for m in selection.matches:
             key = self._field_key(m)
             vals = list(m.values)
-            if key in out:
-                existing = out[key]
-                if isinstance(existing, list):
-                    existing.extend(vals)
-                else:
-                    out[key] = [existing, *vals]
-            else:
-                out[key] = vals if len(vals) > 1 or m.all_of else vals[0]
-
+            value: Any = vals if len(vals) > 1 or m.all_of else vals[0]
             if m.negated:
-                notes.append(
-                    f"negated match on '{m.field}' preserved in IR; Sigma emits via "
-                    "condition-level `not`. Review generated condition if present."
-                )
-        return out
+                negatives.append({key: value})
+                continue
+            for part in positives:
+                if key not in part:
+                    part[key] = value
+                    break
+            else:
+                positives.append({key: value})
+
+        terms: list[str] = []
+        for i, part in enumerate(positives):
+            name = sel_name if i == 0 else f"{sel_name}_{i + 1}"
+            detection[name] = part
+            terms.append(name)
+        for i, part in enumerate(negatives, start=1):
+            name = f"{sel_name}_not_{i}"
+            detection[name] = part
+            terms.append(f"not {name}")
+        if not terms:
+            detection[sel_name] = {}
+            return sel_name
+        if len(terms) == 1 and not negatives:
+            return terms[0]
+        return "(" + " and ".join(terms) + ")"
 
     def _field_key(self, m: FieldMatch) -> str:
         parts: list[str] = [m.field]
@@ -215,7 +237,8 @@ class SigmaEmitter(BaseEmitter):
     ) -> dict[str, Any]:
         doc: dict[str, Any] = {
             "title": rule.title,
-            "id": f"{rule.id}-corr",
+            # Sigma (and pySigma) require rule ids to be UUIDs.
+            "id": str(uuid.uuid5(uuid.NAMESPACE_URL, f"ruletr-corr:{rule.id}")),
             "correlation": {
                 "type": corr.type.value,
                 "rules": [inner_name],
@@ -252,3 +275,18 @@ def _timedelta_to_sigma(td: Any) -> str:
     if total % 60 == 0 and total >= 60:
         return f"{total // 60}m"
     return f"{total}s"
+
+
+def _rewrite_condition(condition: str, expansions: dict[str, str]) -> str:
+    """Replace selection names in a Sigma condition with their expansions."""
+    if all(k == v for k, v in expansions.items()):
+        return condition
+    if condition.strip() in expansions:
+        expr = expansions[condition.strip()]
+        return expr[1:-1] if expr.startswith("(") and expr.endswith(")") else expr
+
+    def repl(m: re.Match[str]) -> str:
+        return expansions.get(m.group(0), m.group(0))
+
+    # Do not touch wildcard references such as "1 of selection*".
+    return re.sub(r"[A-Za-z_][A-Za-z0-9_]*(?![A-Za-z0-9_*])", repl, condition)

@@ -59,6 +59,7 @@ from rule_translator.ir import (
     Status,
 )
 from rule_translator.parsers.base import BaseParser, ParseResult
+from rule_translator.parsers.wazuh.osmatch import translate_osmatch
 from rule_translator.parsers.wazuh.resolver import build_rule_index, resolve_refs
 from rule_translator.parsers.wazuh.xml_loader import load_wazuh_xml
 
@@ -73,6 +74,27 @@ _LEVEL_MAP: list[tuple[int, Level]] = [
 # Tags whose presence in a rule element counts as the rule having its
 # own primitive matches (i.e. not relying on a parent for match terms).
 _PRIMITIVE_MATCH_TAGS = ("match", "regex", "field", "srcip", "user")
+
+# Child elements whose semantics the parser fully understands (match logic
+# or correlation) or that carry metadata only. Anything else inside a
+# <rule> is match logic we drop, so the rule is capped at APPROXIMATE.
+_KNOWN_TAGS = frozenset(
+    {
+        # match logic we translate
+        "match", "regex", "field", "srcip", "user",
+        # dependency / correlation
+        "if_sid", "if_group", "if_matched_sid", "if_matched_group",
+        "frequency", "timeframe", "same_source_ip", "same_source_port",
+        "same_user", "same_field", "different_url", "different_srcip",
+        # metadata / output only
+        "description", "mitre", "group", "info", "options", "compliance",
+        "pci_dss", "gdpr", "hipaa", "nist_800_53", "tsc", "gpg13",
+    }
+)
+
+# OS_Regex constructs whose meaning differs from PCRE: \w also matches
+# '-' and '@', \p is a punctuation class, \. means "any character".
+_OSREGEX_DIALECT = ("\\w", "\\W", "\\p", "\\.")
 
 
 def _map_level(raw: str | None) -> Level:
@@ -139,9 +161,11 @@ class WazuhParser(BaseParser):
         groups = self._collect_groups(rule_el)
 
         _, _, unresolved = resolve_refs(rule_el, rule_index)
+        approximations: list[str] = []
+        unsupported: list[str] = []
 
         # Primitive matches: from this rule first.
-        selection_matches = self._matches_from_rule(rule_el)
+        selection_matches = self._matches_from_rule(rule_el, approximations)
 
         # If this rule relies on a parent (if_matched_sid) and has no own
         # match terms, inline the parent's matches so the Sigma inner
@@ -155,7 +179,7 @@ class WazuhParser(BaseParser):
             parent_id = int(_text(ims_el))
             parent = rule_index.get(parent_id)
             if parent is not None:
-                parent_matches = self._matches_from_rule(parent)
+                parent_matches = self._matches_from_rule(parent, approximations)
                 # Parent matches go first so the inner selection reads
                 # naturally ("failed password" + child-specific extras).
                 selection_matches = parent_matches + selection_matches
@@ -166,6 +190,11 @@ class WazuhParser(BaseParser):
             condition = "selection"
         else:
             # Pure dependency rule with unresolved parent — placeholder.
+            unsupported.append(
+                "rule has no own match terms (it relies on a parent rule, decoder or "
+                "elements not yet translated); emitted query is a placeholder that "
+                "matches nothing"
+            )
             selections["selection"] = Selection(
                 name="selection",
                 matches=[
@@ -177,6 +206,8 @@ class WazuhParser(BaseParser):
                 ],
             )
             condition = "selection"
+
+        approximations.extend(self._semantic_gaps(rule_el))
 
         detection = Detection(selections=selections, condition=condition)
         correlation = self._extract_correlation(rule_el)
@@ -197,6 +228,8 @@ class WazuhParser(BaseParser):
             source_format="wazuh",
             source_meta={"rule_id": rule_id, "source_path": str(path)},
             extensions={"wazuh": wazuh_ext},
+            approximations=list(dict.fromkeys(approximations)),
+            unsupported_reasons=unsupported,
         )
 
     # ------------------------------------------------------------------
@@ -205,48 +238,80 @@ class WazuhParser(BaseParser):
     def _has_own_matches(self, rule_el: Any) -> bool:
         return any(rule_el.find(tag) is not None for tag in _PRIMITIVE_MATCH_TAGS)
 
-    def _matches_from_rule(self, rule_el: Any) -> list[FieldMatch]:
+    def _semantic_gaps(self, rule_el: Any) -> list[str]:
+        """Source semantics this parser does not (yet) carry into the IR."""
+        gaps: list[str] = []
+        dropped = sorted(
+            {c.tag for c in rule_el if isinstance(c.tag, str) and c.tag not in _KNOWN_TAGS}
+        )
+        if dropped:
+            gaps.append(
+                "Wazuh elements not translated (their conditions are missing from the "
+                f"query): {', '.join('<' + t + '>' for t in dropped)}"
+            )
+        if rule_el.find("if_sid") is not None or rule_el.find("if_group") is not None:
+            gaps.append(
+                "if_sid/if_group parent conditions are not inlined; the query is broader "
+                "than the Wazuh rule"
+            )
+        if rule_el.get("level") == "0":
+            gaps.append(
+                "Wazuh level 0 rule: in Wazuh this suppresses matching events instead of "
+                "alerting; deploying it as a detection inverts its purpose"
+            )
+        if rule_el.get("overwrite") == "yes":
+            gaps.append("overwrite=\"yes\": this rule replaces another rule of the same id")
+        return gaps
+
+    def _matches_from_rule(self, rule_el: Any, notes: list[str]) -> list[FieldMatch]:
         out: list[FieldMatch] = []
 
         for match_el in rule_el.findall("match"):
             text = _text(match_el)
             if not text:
                 continue
-            out.append(
-                FieldMatch(
-                    field="full_log",
-                    modifiers=[Modifier.CONTAINS],
-                    values=[text],
-                    negated=(match_el.get("negate") == "yes"),
+            negated = match_el.get("negate") == "yes"
+            mtype = (match_el.get("type") or "osmatch").lower()
+            if mtype == "pcre2":
+                out.append(
+                    FieldMatch(field="full_log", modifiers=[Modifier.RE], values=[text],
+                               negated=negated)
                 )
-            )
+                continue
+            if mtype == "osregex":
+                out.append(self._osregex_match("full_log", text, negated, notes))
+                continue
+            res = translate_osmatch(text, "full_log", negated)
+            notes.extend(res.approximations)
+            if res.match is not None:
+                out.append(res.match)
 
         for regex_el in rule_el.findall("regex"):
             text = _text(regex_el)
             if not text:
                 continue
-            out.append(
-                FieldMatch(
-                    field="full_log",
-                    modifiers=[Modifier.RE],
-                    values=[text],
-                    negated=(regex_el.get("negate") == "yes"),
+            negated = regex_el.get("negate") == "yes"
+            if (regex_el.get("type") or "osregex").lower() == "pcre2":
+                out.append(
+                    FieldMatch(field="full_log", modifiers=[Modifier.RE], values=[text],
+                               negated=negated)
                 )
-            )
+            else:
+                out.append(self._osregex_match("full_log", text, negated, notes))
 
         for field_el in rule_el.findall("field"):
             fname = field_el.get("name")
             text = _text(field_el)
             if not fname or not text:
                 continue
-            out.append(
-                FieldMatch(
-                    field=fname,
-                    modifiers=[Modifier.RE],
-                    values=[text],
-                    negated=(field_el.get("negate") == "yes"),
+            negated = field_el.get("negate") == "yes"
+            if (field_el.get("type") or "osregex").lower() == "pcre2":
+                out.append(
+                    FieldMatch(field=fname, modifiers=[Modifier.RE], values=[text],
+                               negated=negated)
                 )
-            )
+            else:
+                out.append(self._osregex_match(fname, text, negated, notes))
 
         for srcip_el in rule_el.findall("srcip"):
             text = _text(srcip_el)
@@ -265,9 +330,30 @@ class WazuhParser(BaseParser):
         for user_el in rule_el.findall("user"):
             text = _text(user_el)
             if text:
-                out.append(FieldMatch(field="user", modifiers=[Modifier.EQUALS], values=[text]))
+                out.append(
+                    FieldMatch(
+                        field="user",
+                        modifiers=[Modifier.EQUALS],
+                        values=[text],
+                        negated=(user_el.get("negate") == "yes"),
+                    )
+                )
+                notes.append(
+                    "<user> is an OS_Match against Wazuh's decoded user fields "
+                    "(srcuser/dstuser); emitted as equality on 'user'"
+                )
 
         return out
+
+    def _osregex_match(
+        self, field_name: str, text: str, negated: bool, notes: list[str]
+    ) -> FieldMatch:
+        if any(tok in text for tok in _OSREGEX_DIALECT):
+            notes.append(
+                f"OS_Regex {text!r} passed through as PCRE; \\w/\\W/\\p/\\. have "
+                "different meanings in OS_Regex"
+            )
+        return FieldMatch(field=field_name, modifiers=[Modifier.RE], values=[text], negated=negated)
 
     def _collect_groups(self, rule_el: Any) -> list[str]:
         groups: list[str] = []
