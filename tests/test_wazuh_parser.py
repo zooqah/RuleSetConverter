@@ -18,7 +18,9 @@ def test_sshd_bruteforce(wazuh_fixtures_dir: Path) -> None:
 
     parent = next(x for x in r.rules if x.source_meta["rule_id"] == 99001)
     assert parent.correlation is None
-    assert parent.detection.selections["selection"].matches[0].values == ["Failed password"]
+    parent_terms = [(m.field, m.values) for m in parent.detection.selections["selection"].matches]
+    assert ("decoder.name", ["sshd"]) in parent_terms
+    assert ("full_log", ["Failed password"]) in parent_terms
 
     child = next(x for x in r.rules if x.source_meta["rule_id"] == 99002)
     assert child.correlation is not None

@@ -80,6 +80,11 @@ def convert_path(
     if not files:
         report.global_warnings.append(f"no files matched under {input_path}")
 
+    # Optional batch pre-pass (e.g. Wazuh resolves if_sid across files).
+    prepare = getattr(parser, "prepare", None)
+    if callable(prepare):
+        prepare(files)
+
     output_dir.mkdir(parents=True, exist_ok=True)
 
     # batch accumulator — the (rule, result, src_file) triple so we can

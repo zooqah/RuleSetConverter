@@ -45,8 +45,9 @@ def test_apply_mapping_on_wazuh_rule(wazuh_fixtures_dir: Path) -> None:
     # Correlation group_by should have been rewritten to CIM 'src'.
     assert mapped.correlation is not None
     assert mapped.correlation.group_by == ["src"]
-    # No unmapped surprises.
-    assert unmapped == []
+    # decoder.name (from <decoded_as>) has no CIM equivalent and is
+    # reported as unmapped rather than silently dropped.
+    assert unmapped == ["decoder.name"]
 
 
 def test_apply_mapping_records_unmapped() -> None:

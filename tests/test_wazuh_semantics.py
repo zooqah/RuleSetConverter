@@ -157,10 +157,10 @@ def _report(tmp_path: Path, body: str):
 
 
 def test_placeholder_rule_is_unsupported(tmp_path: Path) -> None:
-    # Like sshd 5700: decoder-only root rule, nothing translatable.
+    # Like rules 1-5: only <category>, which is not translated yet.
     rep = _report(
         tmp_path,
-        '<rule id="99430" level="0" noalert="1"><decoded_as>sshd</decoded_as>'
+        '<rule id="99430" level="0" noalert="1"><category>ossec</category>'
         "<description>t</description></rule>",
     )
     assert rep.rules[0].fidelity == Fidelity.UNSUPPORTED
@@ -169,23 +169,22 @@ def test_placeholder_rule_is_unsupported(tmp_path: Path) -> None:
 def test_dropped_element_caps_to_approximate(tmp_path: Path) -> None:
     rep = _report(
         tmp_path,
-        '<rule id="99431" level="5"><program_name>sshd</program_name>'
+        '<rule id="99431" level="5"><hostname>web01</hostname>'
         "<match>Failed</match><description>t</description></rule>",
     )
     r = rep.rules[0]
     assert r.fidelity == Fidelity.APPROXIMATE
-    assert any("<program_name>" in n for n in r.notes)
+    assert any("<hostname>" in n for n in r.notes)
 
 
-def test_if_sid_child_is_approximate(tmp_path: Path) -> None:
+def test_if_group_child_is_approximate(tmp_path: Path) -> None:
     rep = _report(
         tmp_path,
-        '<rule id="99432" level="3"><match>x</match><description>p</description></rule>'
-        '<rule id="99433" level="5"><if_sid>99432</if_sid><match>y</match>'
-        "<description>c</description></rule>",
+        '<rule id="99433" level="5"><if_group>authentication_failed</if_group>'
+        "<match>y</match><description>c</description></rule>",
     )
-    child = next(r for r in rep.rules if r.output_path and r.output_path.endswith("99433.spl"))
-    assert child.fidelity == Fidelity.APPROXIMATE
+    assert rep.rules[0].fidelity == Fidelity.APPROXIMATE
+    assert any("if_group" in n for n in rep.rules[0].notes)
 
 
 def test_level0_is_flagged(tmp_path: Path) -> None:
@@ -233,3 +232,170 @@ def test_osmatch_is_case_insensitive() -> None:
     assert osmatch.CASE_INSENSITIVE is True
     res = translate_osmatch("^Accepted|authenticated.$", "full_log", negated=False)
     assert res.match is not None and str(res.match.values[0]).startswith("(?i)")
+
+
+# ---------------------------------------------------------------------------
+# if_sid chain flattening
+# ---------------------------------------------------------------------------
+def _sel_terms(rule) -> list[list[tuple[str, list]]]:
+    return [
+        [(m.field, list(m.values)) for m in sel.matches]
+        for sel in rule.detection.selections.values()
+    ]
+
+
+def test_if_sid_chain_across_files_inlines_decoder(tmp_path: Path) -> None:
+    # Mirrors sshd 5700 -> 5716, with the parent in a different file.
+    src = tmp_path / "rules"
+    src.mkdir()
+    _write(src, '<rule id="99500" level="0" noalert="1"><decoded_as>sshd</decoded_as>'
+                "<description>p</description></rule>", "0010-parent.xml")
+    _write(src, '<rule id="99501" level="5"><if_sid>99500</if_sid>'
+                "<match>Failed password</match><description>c</description></rule>",
+           "0020-child.xml")
+    rep = convert_path(src, tmp_path / "out", "wazuh", "splunk")
+    assert not any("unresolved" in w for w in rep.global_warnings)
+    child = next(r for r in rep.rules if r.output_path and r.output_path.endswith("99501.spl"))
+    spl = Path(child.output_path).read_text()
+    assert 'decoder.name="sshd"' in spl
+    assert "Failed password" in spl
+    assert child.fidelity == Fidelity.EXACT
+
+
+def test_multi_level_chain(tmp_path: Path) -> None:
+    rule = _rule(
+        tmp_path,
+        '<rule id="99510" level="0"><decoded_as>web-accesslog</decoded_as>'
+        "<description>g</description></rule>"
+        '<rule id="99511" level="0"><if_sid>99510</if_sid><match> 404 </match>'
+        "<description>p</description></rule>"
+        '<rule id="99512" level="6"><if_sid>99511</if_sid><match>.php</match>'
+        "<description>c</description></rule>",
+        99512,
+    )
+    assert _sel_terms(rule) == [[
+        ("decoder.name", ["web-accesslog"]),
+        ("full_log", [" 404 "]),
+        ("full_log", [".php"]),
+    ]]
+
+
+def test_multiple_parents_become_or(tmp_path: Path) -> None:
+    rule = _rule(
+        tmp_path,
+        '<rule id="99520" level="0"><decoded_as>sshd</decoded_as><description>a</description></rule>'
+        '<rule id="99521" level="0"><decoded_as>pam</decoded_as><description>b</description></rule>'
+        '<rule id="99522" level="5"><if_sid>99520, 99521</if_sid><match>root</match>'
+        "<description>c</description></rule>",
+        99522,
+    )
+    assert rule.detection.condition == "alt_1 or alt_2"
+    assert _sel_terms(rule) == [
+        [("decoder.name", ["sshd"]), ("full_log", ["root"])],
+        [("decoder.name", ["pam"]), ("full_log", ["root"])],
+    ]
+
+
+def test_unresolved_parent_is_flagged(tmp_path: Path) -> None:
+    rep = _report(
+        tmp_path,
+        '<rule id="99530" level="5"><if_sid>1234567</if_sid><match>x</match>'
+        "<description>c</description></rule>",
+    )
+    assert rep.rules[0].fidelity == Fidelity.APPROXIMATE
+    assert any("1234567 not found" in n for n in rep.rules[0].notes)
+
+
+def test_if_sid_cycle_does_not_hang(tmp_path: Path) -> None:
+    rule = _rule(
+        tmp_path,
+        '<rule id="99540" level="3"><if_sid>99541</if_sid><match>a</match><description>a</description></rule>'
+        '<rule id="99541" level="3"><if_sid>99540</if_sid><match>b</match><description>b</description></rule>',
+        99540,
+    )
+    assert rule.approximations and any("cycle" in n for n in rule.approximations)
+
+
+def test_parent_untranslated_element_propagates(tmp_path: Path) -> None:
+    rep = _report(
+        tmp_path,
+        '<rule id="99550" level="0"><category>windows</category><description>p</description></rule>'
+        '<rule id="99551" level="5"><if_sid>99550</if_sid><match>x</match>'
+        "<description>c</description></rule>",
+    )
+    child = next(r for r in rep.rules if r.output_path and r.output_path.endswith("99551.spl"))
+    assert child.fidelity == Fidelity.APPROXIMATE
+    assert any("parent rule 99550" in n and "<category>" in n for n in child.notes)
+
+
+# ---------------------------------------------------------------------------
+# <var> expansion
+# ---------------------------------------------------------------------------
+def test_var_expansion_in_match_and_frequency(tmp_path: Path) -> None:
+    src = tmp_path / "vars.xml"
+    src.write_text(
+        '<var name="BAD_WORDS">failure|denied</var>\n<var name="X_FREQ">8</var>\n'
+        '<group name="t,">'
+        '<rule id="99560" level="2"><match>$BAD_WORDS</match><description>a</description></rule>'
+        '<rule id="99561" level="10" frequency="$X_FREQ" timeframe="60">'
+        "<if_matched_sid>99560</if_matched_sid><description>b</description></rule>"
+        "</group>",
+        encoding="utf-8",
+    )
+    rules = WazuhParser().parse(src).rules
+    a = next(r for r in rules if r.source_meta["rule_id"] == 99560)
+    assert _sel_terms(a) == [[("full_log", ["failure", "denied"])]]
+    b = next(r for r in rules if r.source_meta["rule_id"] == 99561)
+    assert b.correlation is not None and b.correlation.condition_count == 8
+
+
+def test_os_match_end_anchor_not_treated_as_var(tmp_path: Path) -> None:
+    rule = _rule(
+        tmp_path,
+        '<rule id="99570" level="3"><match>closed$</match><description>a</description></rule>',
+        99570,
+    )
+    assert _sel_terms(rule) == [[("full_log", ["closed"])]]
+    assert rule.detection.selections["selection"].matches[0].modifiers == [Modifier.ENDSWITH]
+
+
+# ---------------------------------------------------------------------------
+# Static decoded fields + program_name keep exact anchors
+# ---------------------------------------------------------------------------
+def test_static_fields_and_program_name(tmp_path: Path) -> None:
+    rule = _rule(
+        tmp_path,
+        '<rule id="99580" level="5"><program_name>^sshd</program_name>'
+        "<id>^4625$</id><status>failure|denied</status><url>.php$</url>"
+        "<description>t</description></rule>",
+        99580,
+    )
+    terms = {
+        m.field: (m.modifiers, list(m.values))
+        for m in rule.detection.selections["selection"].matches
+    }
+    assert terms["predecoder.program_name"] == ([Modifier.STARTSWITH], ["sshd"])
+    assert terms["id"] == ([Modifier.EQUALS], ["4625"])
+    assert terms["status"] == ([Modifier.CONTAINS], ["failure", "denied"])
+    assert terms["url"] == ([Modifier.ENDSWITH], [".php"])
+    assert rule.approximations == []
+
+
+def test_wazuh_json_mapping_prefixes(tmp_path: Path) -> None:
+    from rule_translator.mapping import apply_mapping, load_mapping
+
+    rule = _rule(
+        tmp_path,
+        '<rule id="99590" level="5" frequency="4" timeframe="60">'
+        '<if_matched_sid>99591</if_matched_sid><same_source_ip/>'
+        "<description>t</description></rule>"
+        '<rule id="99591" level="3"><field name="win.system.eventID">^4625$</field>'
+        "<status>failure</status><description>p</description></rule>",
+        99590,
+    )
+    fm = load_mapping(Path(__file__).parent.parent / "mappings" / "wazuh_json.yml")
+    mapped, unmapped = apply_mapping(rule, fm)
+    fields = [m.field for m in mapped.detection.selections["selection"].matches]
+    assert "data.win.system.eventID" in fields and "data.status" in fields
+    assert mapped.correlation is not None and mapped.correlation.group_by == ["data.srcip"]
+    assert unmapped == []

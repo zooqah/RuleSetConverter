@@ -41,6 +41,7 @@ selection and reported as a partial resolution in the warnings.
 from __future__ import annotations
 
 import hashlib
+import re
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
@@ -73,7 +74,28 @@ _LEVEL_MAP: list[tuple[int, Level]] = [
 
 # Tags whose presence in a rule element counts as the rule having its
 # own primitive matches (i.e. not relying on a parent for match terms).
-_PRIMITIVE_MATCH_TAGS = ("match", "regex", "field", "srcip", "user")
+# Rule elements that are an OS_Match against one decoded / static field.
+# Names are Wazuh's own (as in alerts.json: ``data.id``, ``location``, …);
+# use a mapping file to target other schemas.
+_STATIC_FIELD_TAGS = {
+    "id": "id",
+    "status": "status",
+    "action": "action",
+    "url": "url",
+    "extra_data": "extra_data",
+    "location": "location",
+}
+
+_PRIMITIVE_MATCH_TAGS = (
+    "match", "regex", "field", "srcip", "user", "decoded_as", "program_name",
+    *_STATIC_FIELD_TAGS,
+)
+
+# Upper bound on OR-alternatives produced by flattening multi-parent
+# if_sid chains. Beyond this we keep only the rule's own terms.
+_MAX_ALTERNATIVES = 16
+
+_VAR_REF = re.compile(r"\$([A-Za-z_][A-Za-z0-9_]*)")
 
 # Child elements whose semantics the parser fully understands (match logic
 # or correlation) or that carry metadata only. Anything else inside a
@@ -81,7 +103,8 @@ _PRIMITIVE_MATCH_TAGS = ("match", "regex", "field", "srcip", "user")
 _KNOWN_TAGS = frozenset(
     {
         # match logic we translate
-        "match", "regex", "field", "srcip", "user",
+        "match", "regex", "field", "srcip", "user", "decoded_as", "program_name",
+        "id", "status", "action", "url", "extra_data", "location",
         # dependency / correlation
         "if_sid", "if_group", "if_matched_sid", "if_matched_group",
         "frequency", "timeframe", "same_source_ip", "same_source_port",
@@ -114,6 +137,16 @@ def _text(el: Any) -> str:
     return (el.text or "").strip()
 
 
+def _pattern_text(el: Any) -> str:
+    """Pattern text with significant spaces kept.
+
+    Upstream rules deliberately use leading/trailing spaces in patterns
+    (``<match>INFO: </match>``), so only line breaks / tabs from XML
+    indentation are trimmed, never spaces.
+    """
+    return (el.text or "").strip("\r\n\t")
+
+
 def _stable_rule_uuid(rule_id: int, title: str) -> str:
     h = hashlib.sha1(f"wazuh:{rule_id}:{title}".encode()).hexdigest()  # noqa: S324
     return f"{h[0:8]}-{h[8:12]}-{h[12:16]}-{h[16:20]}-{h[20:32]}"
@@ -125,9 +158,42 @@ class WazuhParser(BaseParser):
     name = "wazuh"
     file_patterns = ("*.xml",)
 
+    def __init__(self) -> None:
+        self._roots: dict[Path, Any] = {}
+        self._global_index: dict[int, Any] = {}
+        self._global_vars: dict[str, str] = {}
+
+    def prepare(self, paths: list[Path]) -> list[str]:
+        """Pre-pass over the whole batch.
+
+        Wazuh resolves ``if_sid`` / ``if_matched_sid`` across *all* loaded
+        rule files (e.g. sshd rules hang off syslog rules defined in other
+        files), so the rule index and ``<var>`` table must be global.
+        Returns warnings for files that could not be loaded; the per-file
+        ``parse`` call reports those again as parse errors.
+        """
+        warnings: list[str] = []
+        roots: list[Any] = []
+        for path in paths:
+            try:
+                root = load_wazuh_xml(path)
+            except ValueError as exc:
+                warnings.append(str(exc))
+                continue
+            self._roots[path] = root
+            roots.append(root)
+            self._global_vars.update(_collect_vars(root))
+        for root in roots:
+            _expand_vars(root, self._global_vars)
+        self._global_index = build_rule_index(roots)
+        return warnings
+
     def parse(self, path: Path) -> ParseResult:
-        root = load_wazuh_xml(path)
-        rule_index = build_rule_index([root])
+        root = self._roots.get(path)
+        if root is None:
+            root = load_wazuh_xml(path)
+            _expand_vars(root, {**self._global_vars, **_collect_vars(root)})
+        rule_index = {**self._global_index, **build_rule_index([root])}
 
         result = ParseResult(source_path=str(path))
 
@@ -164,36 +230,38 @@ class WazuhParser(BaseParser):
         approximations: list[str] = []
         unsupported: list[str] = []
 
-        # Primitive matches: from this rule first.
-        selection_matches = self._matches_from_rule(rule_el, approximations)
+        # Wazuh only evaluates a rule after one of its if_sid parents
+        # matched, so the parents' conditions are part of this rule's
+        # predicate. Flatten the chain into OR-alternatives of AND-terms.
+        alternatives = self._flatten(rule_el, rule_index, approximations, set())
 
-        # If this rule relies on a parent (if_matched_sid) and has no own
-        # match terms, inline the parent's matches so the Sigma inner
-        # selection still has content.
+        # if_matched_sid rules usually have no own match terms; Wazuh counts
+        # events that matched the referenced parent, so inline the parent's
+        # (flattened) predicate.
         ims_el = rule_el.find("if_matched_sid")
         if (
             ims_el is not None
             and _text(ims_el).isdigit()
             and not self._has_own_matches(rule_el)
         ):
-            parent_id = int(_text(ims_el))
-            parent = rule_index.get(parent_id)
+            parent = rule_index.get(int(_text(ims_el)))
             if parent is not None:
-                parent_matches = self._matches_from_rule(parent, approximations)
-                # Parent matches go first so the inner selection reads
-                # naturally ("failed password" + child-specific extras).
-                selection_matches = parent_matches + selection_matches
+                parent_alts = self._flatten(parent, rule_index, approximations, set())
+                alternatives = _combine(parent_alts, alternatives, approximations)
 
+        alternatives = [a for a in alternatives if a] or [[]]
         selections: dict[str, Selection] = {}
-        if selection_matches:
-            selections["selection"] = Selection(name="selection", matches=selection_matches)
+        if len(alternatives) == 1 and alternatives[0]:
+            selections["selection"] = Selection(name="selection", matches=alternatives[0])
             condition = "selection"
+        elif len(alternatives) > 1:
+            for i, alt in enumerate(alternatives, start=1):
+                selections[f"alt_{i}"] = Selection(name=f"alt_{i}", matches=alt)
+            condition = " or ".join(selections)
         else:
-            # Pure dependency rule with unresolved parent — placeholder.
             unsupported.append(
-                "rule has no own match terms (it relies on a parent rule, decoder or "
-                "elements not yet translated); emitted query is a placeholder that "
-                "matches nothing"
+                "rule has no translatable match terms (neither its own nor via its "
+                "if_sid parents); emitted query is a placeholder that matches nothing"
             )
             selections["selection"] = Selection(
                 name="selection",
@@ -207,7 +275,7 @@ class WazuhParser(BaseParser):
             )
             condition = "selection"
 
-        approximations.extend(self._semantic_gaps(rule_el))
+        approximations.extend(self._semantic_gaps(rule_el, is_self=True))
 
         detection = Detection(selections=selections, condition=condition)
         correlation = self._extract_correlation(rule_el)
@@ -238,22 +306,30 @@ class WazuhParser(BaseParser):
     def _has_own_matches(self, rule_el: Any) -> bool:
         return any(rule_el.find(tag) is not None for tag in _PRIMITIVE_MATCH_TAGS)
 
-    def _semantic_gaps(self, rule_el: Any) -> list[str]:
-        """Source semantics this parser does not (yet) carry into the IR."""
+    def _semantic_gaps(self, rule_el: Any, is_self: bool) -> list[str]:
+        """Source semantics this parser does not (yet) carry into the IR.
+
+        ``is_self`` is False when ``rule_el`` is an if_sid ancestor being
+        inlined: its untranslated match elements still weaken this rule,
+        but its level / overwrite attributes do not apply.
+        """
         gaps: list[str] = []
         dropped = sorted(
             {c.tag for c in rule_el if isinstance(c.tag, str) and c.tag not in _KNOWN_TAGS}
         )
         if dropped:
+            who = "" if is_self else f" (in parent rule {rule_el.get('id')})"
             gaps.append(
-                "Wazuh elements not translated (their conditions are missing from the "
-                f"query): {', '.join('<' + t + '>' for t in dropped)}"
+                f"Wazuh elements not translated{who} (their conditions are missing from "
+                f"the query): {', '.join('<' + t + '>' for t in dropped)}"
             )
-        if rule_el.find("if_sid") is not None or rule_el.find("if_group") is not None:
+        if rule_el.find("if_group") is not None:
             gaps.append(
-                "if_sid/if_group parent conditions are not inlined; the query is broader "
-                "than the Wazuh rule"
+                "if_group parent conditions are not inlined; the query is broader than "
+                "the Wazuh rule"
             )
+        if not is_self:
+            return gaps
         if rule_el.get("level") == "0":
             gaps.append(
                 "Wazuh level 0 rule: in Wazuh this suppresses matching events instead of "
@@ -263,12 +339,89 @@ class WazuhParser(BaseParser):
             gaps.append("overwrite=\"yes\": this rule replaces another rule of the same id")
         return gaps
 
+    def _flatten(
+        self,
+        rule_el: Any,
+        index: dict[int, Any],
+        notes: list[str],
+        visiting: set[int],
+    ) -> list[list[FieldMatch]]:
+        """Return this rule's predicate as OR-alternatives of AND-terms,
+        including every if_sid ancestor."""
+        own = self._matches_from_rule(rule_el, notes)
+        rid = int(rule_el.get("id", "-1"))
+        if rid in visiting:
+            notes.append(f"if_sid cycle through rule {rid}; chain cut")
+            return [own]
+
+        parent_ids: list[int] = []
+        for el in rule_el.findall("if_sid"):
+            for tok in (t.strip() for t in _text(el).split(",")):
+                if tok.isdigit():
+                    parent_ids.append(int(tok))
+        if not parent_ids:
+            return [own]
+
+        parent_alts: list[list[FieldMatch]] = []
+        for pid in parent_ids:
+            parent = index.get(pid)
+            if parent is None:
+                notes.append(
+                    f"if_sid parent {pid} not found; its conditions are missing from the query"
+                )
+                parent_alts.append([])
+                continue
+            notes.extend(self._semantic_gaps(parent, is_self=False))
+            parent_alts.extend(self._flatten(parent, index, notes, visiting | {rid}))
+
+        return _combine(parent_alts, [own], notes)
+
     def _matches_from_rule(self, rule_el: Any, notes: list[str]) -> list[FieldMatch]:
         out: list[FieldMatch] = []
 
+        # Decoder / pre-decoder constraints. Field names follow Wazuh's own
+        # alert/archive JSON (``decoder.name``, ``predecoder.program_name``).
+        decoded_el = rule_el.find("decoded_as")
+        if decoded_el is not None and _text(decoded_el):
+            out.append(
+                FieldMatch(field="decoder.name", modifiers=[Modifier.EQUALS],
+                           values=[_text(decoded_el)])
+            )
+        for pn_el in rule_el.findall("program_name"):
+            text = _pattern_text(pn_el)
+            if not text.strip():
+                continue
+            if (pn_el.get("type") or "osmatch").lower() == "pcre2":
+                out.append(FieldMatch(field="predecoder.program_name",
+                                      modifiers=[Modifier.RE], values=[text],
+                                      negated=pn_el.get("negate") == "yes"))
+                continue
+            # program_name is isolated by the pre-decoder, so anchors are exact.
+            res = translate_osmatch(text, "predecoder.program_name",
+                                    pn_el.get("negate") == "yes", exact_anchors=True)
+            notes.extend(res.approximations)
+            if res.match is not None:
+                out.append(res.match)
+
+        for tag, target in _STATIC_FIELD_TAGS.items():
+            for el in rule_el.findall(tag):
+                text = _pattern_text(el)
+                if not text.strip():
+                    continue
+                negated = el.get("negate") == "yes"
+                if (el.get("type") or "osmatch").lower() == "pcre2":
+                    out.append(FieldMatch(field=target, modifiers=[Modifier.RE],
+                                          values=[text], negated=negated))
+                    continue
+                # Decoded fields hold just the value, so anchors are exact.
+                res = translate_osmatch(text, target, negated, exact_anchors=True)
+                notes.extend(res.approximations)
+                if res.match is not None:
+                    out.append(res.match)
+
         for match_el in rule_el.findall("match"):
-            text = _text(match_el)
-            if not text:
+            text = _pattern_text(match_el)
+            if not text.strip():
                 continue
             negated = match_el.get("negate") == "yes"
             mtype = (match_el.get("type") or "osmatch").lower()
@@ -287,8 +440,8 @@ class WazuhParser(BaseParser):
                 out.append(res.match)
 
         for regex_el in rule_el.findall("regex"):
-            text = _text(regex_el)
-            if not text:
+            text = _pattern_text(regex_el)
+            if not text.strip():
                 continue
             negated = regex_el.get("negate") == "yes"
             if (regex_el.get("type") or "osregex").lower() == "pcre2":
@@ -301,8 +454,8 @@ class WazuhParser(BaseParser):
 
         for field_el in rule_el.findall("field"):
             fname = field_el.get("name")
-            text = _text(field_el)
-            if not fname or not text:
+            text = _pattern_text(field_el)
+            if not fname or not text.strip():
                 continue
             negated = field_el.get("negate") == "yes"
             if (field_el.get("type") or "osregex").lower() == "pcre2":
@@ -572,3 +725,57 @@ class WazuhParser(BaseParser):
                 category = "wazuh"
 
         return LogSource(product=product, service=service, category=category)
+
+
+def _combine(
+    left: list[list[FieldMatch]],
+    right: list[list[FieldMatch]],
+    notes: list[str],
+) -> list[list[FieldMatch]]:
+    """AND two predicates given as OR-alternatives (cross product)."""
+    combined: list[list[FieldMatch]] = []
+    seen: set[str] = set()
+    for a in left:
+        for b in right:
+            alt = [*a, *b]
+            key = repr([m.model_dump() for m in alt])
+            if key not in seen:
+                seen.add(key)
+                combined.append(alt)
+    if len(combined) > _MAX_ALTERNATIVES:
+        notes.append(
+            f"if_sid chain expands to {len(combined)} alternatives (> {_MAX_ALTERNATIVES}); "
+            "parent conditions dropped, the query is broader than the Wazuh rule"
+        )
+        return [b for b in right] or [[]]
+    return combined
+
+
+def _collect_vars(root: Any) -> dict[str, str]:
+    return {
+        el.get("name"): (el.text or "").strip()
+        for el in root.iter("var")
+        if el.get("name")
+    }
+
+
+def _expand_vars(root: Any, variables: dict[str, str]) -> None:
+    """Substitute ``$NAME`` references to declared ``<var>`` values in place.
+
+    Only names that are actually declared are replaced, so OS_Match /
+    OS_Regex end anchors (``$``) are left alone.
+    """
+    if not variables:
+        return
+
+    def sub(text: str) -> str:
+        return _VAR_REF.sub(lambda m: variables.get(m.group(1), m.group(0)), text)
+
+    for rule_el in root.iter("rule"):
+        for attr, val in list(rule_el.attrib.items()):
+            if "$" in val:
+                rule_el.set(attr, sub(val))
+        for el in rule_el.iter():
+            if el.text and "$" in el.text:
+                el.text = sub(el.text)
+

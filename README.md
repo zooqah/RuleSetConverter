@@ -131,25 +131,39 @@ Against the official Wazuh v4.14.6 upstream ruleset (168 files, **4504 rules**):
 
 | Target                | exact | approximate | unsupported | malformed files |
 |-----------------------|------:|------------:|------------:|----------------:|
-| → Sigma YAML          |   150 |        3674 |         680 |               1 |
-| → Splunk SPL (CIM)    |   122 |        3702 |         680 |               1 |
+| → Sigma YAML          |  1814 |        2660 |          30 |               1 |
+| → Splunk SPL          |  1809 |        2661 |          34 |               1 |
 
 These labels are deliberately conservative: a rule is only `exact` when
-nothing in the source rule was dropped or relaxed. The big buckets today:
+nothing in the source rule (or in any of its `if_sid` ancestors) was
+dropped or relaxed. Every non-exact rule carries the reason in the report.
+The biggest remaining reasons:
 
-- **approximate** — mostly `if_sid` / `if_group` children (3989 rules)
-  whose parent conditions are not inlined yet, plus elements such as
-  `<decoded_as>`, `<program_name>`, `<id>`, `<action>` that are not
-  translated yet. The query still runs but is broader than the Wazuh rule.
-- **unsupported** — rules with no translatable match terms of their own
-  (typically decoder-only root rules like sshd `5700`). Their emitted
-  query is a placeholder that matches nothing.
+- `<category>` (decoder type) in an ancestor rule — not translated yet.
+- OS_Regex patterns passed through as PCRE (`\.`, `\w`, `\p` mean
+  different things in OS_Regex).
+- Level 0 rules: in Wazuh they *suppress* events; flagged so they are not
+  deployed as detections by accident.
+- `if_group` parents, `<list>` (CDB lists), `<hostname>` and a few other
+  elements.
 
-Earlier versions of this table reported ~4400 `exact`. Differential
-testing against a live Wazuh manager and Splunk showed that many of
-those queries matched the wrong events (e.g. OS_Match `|` treated as a
-literal, regexes silently dropped by the native emitter, negated matches
-inverted), so the labels were wrong, not the rules.
+`if_sid` chains are flattened across files (e.g. sshd `5716` becomes
+`decoder.name="sshd" AND full_log contains …`), and `<var>` references
+are expanded.
+
+Known semantic difference that labels cannot capture: Wazuh evaluates
+sibling rules in order and only the first match fires, while SIEM
+queries are independent. An event that Wazuh attributes to `5710` can
+also match the translated `5716`.
+
+### Field mappings
+
+| Mapping file                  | Use when the events look like…                         |
+|-------------------------------|--------------------------------------------------------|
+| *(none)*                      | raw Wazuh rule field names                              |
+| `mappings/wazuh_json.yml`     | Wazuh `alerts.json` / `archives.json` (e.g. indexed into Splunk as `_json`) |
+| `mappings/wazuh_to_cim.yml`   | Splunk CIM data models                                  |
+| `mappings/wazuh_to_ecs.yml`   | Elastic Common Schema                                   |
 
 ---
 

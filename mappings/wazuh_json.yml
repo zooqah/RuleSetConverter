@@ -1,0 +1,66 @@
+# Wazuh rule fields → Wazuh's own alert / archive JSON (alerts.json,
+# archives.json), e.g. when those files are indexed into Splunk with
+# sourcetype=_json or read from the Wazuh indexer.
+#
+# Decoded fields live under ``data.``; decoder, pre-decoder, location
+# and full_log are top-level.
+#
+#     ruletr convert rules/ --from wazuh --to splunk \
+#         --map mappings/wazuh_json.yml -o out/
+
+name: wazuh_json
+version: 1
+source: wazuh
+target: wazuh_json
+
+fields:
+  # top-level in Wazuh JSON
+  full_log: full_log
+  location: location
+  decoder.name: decoder.name
+  decoder.parent: decoder.parent
+  predecoder.program_name: predecoder.program_name
+  predecoder.hostname: predecoder.hostname
+  # static decoded fields (IR names → data.*)
+  src_ip: data.srcip
+  srcip: data.srcip
+  dstip: data.dstip
+  dst_ip: data.dstip
+  srcport: data.srcport
+  src_port: data.srcport
+  dstport: data.dstport
+  srcuser: data.srcuser
+  dstuser: data.dstuser
+  user: data.dstuser
+  id: data.id
+  status: data.status
+  action: data.action
+  url: data.url
+  extra_data: data.extra_data
+  protocol: data.protocol
+  system_name: data.system_name
+
+group_by:
+  src_ip: data.srcip
+  user: data.dstuser
+  src_port: data.srcport
+
+# Dynamic decoded fields used in <field name="…"> rules. Longest prefix
+# wins; names listed under ``fields`` above are never prefixed.
+prefixes:
+  "win.": "data.win."
+  "audit.": "data.audit."
+  "office365.": "data.office365."
+  "aws.": "data.aws."
+  "gcp.": "data.gcp."
+  "azure.": "data.azure."
+  "github.": "data.github."
+  "docker.": "data.docker."
+  "osquery.": "data.osquery."
+  "vulnerability.": "data.vulnerability."
+  "virustotal.": "data.virustotal."
+  "sca.": "data.sca."
+  "data.": "data."
+  # Every other decoded field (dynamic <field name="…">, e.g. fortigate
+  # devid, integration) also lives under data.* in Wazuh JSON.
+  "": "data."
