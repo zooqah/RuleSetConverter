@@ -62,7 +62,7 @@ def test_empty_directory(tmp_path: Path) -> None:
 def test_mixed_valid_invalid_files(tmp_path: Path, wazuh_fixtures_dir: Path) -> None:
     src = tmp_path / "src"
     src.mkdir()
-    (src / "ok.xml").write_bytes((wazuh_fixtures_dir / "sysmon_process_create.xml").read_bytes())
+    (src / "ok.xml").write_bytes((wazuh_fixtures_dir / "simple_exact.xml").read_bytes())
     (src / "broken.xml").write_text("<group><rule id='x unclosed")
     out = tmp_path / "out"
     report = convert_path(src, out, "wazuh", "sigma")

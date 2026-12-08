@@ -31,7 +31,7 @@ def test_convert_dir_native_splunk(tmp_path: Path, wazuh_fixtures_dir: Path) -> 
 def test_convert_single_file_sigma(tmp_path: Path, wazuh_fixtures_dir: Path) -> None:
     out = tmp_path / "out"
     report = convert_path(
-        input_path=wazuh_fixtures_dir / "sysmon_process_create.xml",
+        input_path=wazuh_fixtures_dir / "simple_exact.xml",
         output_dir=out,
         source="wazuh",
         target="sigma",

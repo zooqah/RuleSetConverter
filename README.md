@@ -127,14 +127,29 @@ The report (printed to the console + JSON file) also lists:
 
 ## Real-world results
 
-Against the official Wazuh v4.9.0 upstream ruleset (167 files, **4474 rules**):
+Against the official Wazuh v4.14.6 upstream ruleset (168 files, **4504 rules**):
 
-| Target                | exact | approximate | unsupported | crashes |
-|-----------------------|------:|------------:|------------:|--------:|
-| → Sigma YAML          |  4468 |           5 |         1 * |       0 |
-| → Splunk SPL (CIM)    |  4413 |          60 |         1 * |       0 |
+| Target                | exact | approximate | unsupported | malformed files |
+|-----------------------|------:|------------:|------------:|----------------:|
+| → Sigma YAML          |   150 |        3674 |         680 |               1 |
+| → Splunk SPL (CIM)    |   122 |        3702 |         680 |               1 |
 
-\* The single "unsupported" is a Wazuh upstream file with malformed XML that `ruletr` detects and reports instead of crashing.
+These labels are deliberately conservative: a rule is only `exact` when
+nothing in the source rule was dropped or relaxed. The big buckets today:
+
+- **approximate** — mostly `if_sid` / `if_group` children (3989 rules)
+  whose parent conditions are not inlined yet, plus elements such as
+  `<decoded_as>`, `<program_name>`, `<id>`, `<action>` that are not
+  translated yet. The query still runs but is broader than the Wazuh rule.
+- **unsupported** — rules with no translatable match terms of their own
+  (typically decoder-only root rules like sshd `5700`). Their emitted
+  query is a placeholder that matches nothing.
+
+Earlier versions of this table reported ~4400 `exact`. Differential
+testing against a live Wazuh manager and Splunk showed that many of
+those queries matched the wrong events (e.g. OS_Match `|` treated as a
+literal, regexes silently dropped by the native emitter, negated matches
+inverted), so the labels were wrong, not the rules.
 
 ---
 

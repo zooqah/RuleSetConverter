@@ -1,0 +1,11 @@
+<!--
+  Synthetic Wazuh rule whose semantics translate without loss:
+  plain OS_Match substrings ORed with '|', and an end anchor.
+-->
+<group name="syslog,test,">
+  <rule id="99300" level="5">
+    <match>illegal user|invalid user</match>
+    <description>Test: login attempt with a non-existent user</description>
+    <group>invalid_login,</group>
+  </rule>
+</group>

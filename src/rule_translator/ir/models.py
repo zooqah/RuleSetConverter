@@ -144,6 +144,12 @@ class Rule(_Frozen):
     source_format: str
     source_meta: dict[str, Any] = Field(default_factory=dict)
     extensions: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    # Parser-side fidelity caps. A parser that had to drop or relax part
+    # of the source semantics records why here; the pipeline then caps the
+    # emitter's fidelity (EXACT → APPROXIMATE, anything → UNSUPPORTED) so
+    # the report can never claim more than the parser actually preserved.
+    approximations: list[str] = Field(default_factory=list)
+    unsupported_reasons: list[str] = Field(default_factory=list)
 
     def wazuh(self) -> WazuhExt | None:
         raw = self.extensions.get("wazuh")

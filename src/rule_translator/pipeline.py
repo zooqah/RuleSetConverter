@@ -143,6 +143,7 @@ def convert_path(
                 continue
 
             emit_result.unmapped_fields = list(set(emit_result.unmapped_fields + unmapped))
+            _apply_parser_caps(rule_for_emit, emit_result)
             batch.append((rule, emit_result, src_file))
 
     # ------------------------------------------------------------------
@@ -151,11 +152,15 @@ def convert_path(
     _detect_and_resolve_collisions(batch, report)
 
     # Write per-rule files (unless combined-output emitter opts out).
+    # ``written`` tracks names claimed in THIS run, so re-running into an
+    # existing output directory overwrites instead of piling up "-2" copies.
+    written: set[str] = set()
     for rule, emit_result, src_file in batch:
         out_path: Path | None = None
         if not emitter.combined_output:
             out_path = _write_per_rule_output(
-                output_dir, src_file, rule, emitter.file_extension, emit_result, namespace
+                output_dir, src_file, rule, emitter.file_extension, emit_result, namespace,
+                written,
             )
 
         report.rules.append(
@@ -178,6 +183,32 @@ def convert_path(
         report.global_warnings.append(f"combined output written to {combined_path}")
 
     return report
+
+
+# ---------------------------------------------------------------------------
+# Fidelity caps from the parser
+# ---------------------------------------------------------------------------
+_FIDELITY_RANK = {
+    Fidelity.EXACT: 0,
+    Fidelity.APPROXIMATE: 1,
+    Fidelity.UNVERIFIED: 2,
+    Fidelity.UNSUPPORTED: 3,
+}
+
+
+def _apply_parser_caps(rule: Rule, result: EmitResult) -> None:
+    """Never report more fidelity than the parser preserved.
+
+    Emitters judge only what they were given; if the parser already had
+    to drop or relax source semantics, the emitted query cannot be EXACT.
+    """
+    if rule.unsupported_reasons:
+        result.fidelity = Fidelity.UNSUPPORTED
+        result.notes = [*rule.unsupported_reasons, *result.notes]
+    if rule.approximations:
+        if _FIDELITY_RANK[result.fidelity] < _FIDELITY_RANK[Fidelity.APPROXIMATE]:
+            result.fidelity = Fidelity.APPROXIMATE
+        result.notes = [*result.notes, *rule.approximations]
 
 
 # ---------------------------------------------------------------------------
@@ -219,9 +250,6 @@ def _detect_and_resolve_collisions(
 # ---------------------------------------------------------------------------
 # Per-rule output writer with filename collision resolution.
 # ---------------------------------------------------------------------------
-_used_file_names: set[str]
-
-
 def _write_per_rule_output(
     output_dir: Path,
     src_file: Path,
@@ -229,22 +257,22 @@ def _write_per_rule_output(
     extension: str,
     result: EmitResult,
     namespace: str | None,
+    written: set[str],
 ) -> Path:
     base_stem = f"{src_file.stem}__{rule.source_meta.get('rule_id', rule.id[:8])}"
     stem = namespaced_file_stem(namespace, base_stem)
 
-    out_path = output_dir / f"{stem}{extension}"
-    if out_path.exists():
-        # Rare: file already exists from a previous rule in this batch
-        # (e.g. two rules in two files happen to share the same stem +
-        # rule_id after namespacing). Suffix until free.
+    name = f"{stem}{extension}"
+    if name in written:
+        # Two rules in this batch share stem + rule_id (e.g. after
+        # namespacing). Suffix until free *within this run*; files left
+        # over from earlier runs are overwritten.
         counter = 2
-        while True:
-            candidate = output_dir / f"{stem}-{counter}{extension}"
-            if not candidate.exists():
-                out_path = candidate
-                break
+        while f"{stem}-{counter}{extension}" in written:
             counter += 1
+        name = f"{stem}-{counter}{extension}"
+    written.add(name)
+    out_path = output_dir / name
 
     out_path.write_text(result.output, encoding="utf-8")
     if result.sigma_yaml and extension != ".yml":
