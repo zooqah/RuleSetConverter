@@ -142,7 +142,9 @@ def _pattern_text(el: Any) -> str:
 
     Upstream rules deliberately use leading/trailing spaces in patterns
     (``<match>INFO: </match>``), so only line breaks / tabs from XML
-    indentation are trimmed, never spaces.
+    indentation are trimmed, never spaces. Verified with wazuh-logtest
+    4.14.6: ``<match>zzqq </match>`` fires on "test: zzqq yes" but not
+    on "test: zzqq".
     """
     return (el.text or "").strip("\r\n\t")
 

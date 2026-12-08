@@ -399,3 +399,14 @@ def test_wazuh_json_mapping_prefixes(tmp_path: Path) -> None:
     assert "data.win.system.eventID" in fields and "data.status" in fields
     assert mapped.correlation is not None and mapped.correlation.group_by == ["data.srcip"]
     assert unmapped == []
+
+
+def test_trailing_space_in_match_is_kept(tmp_path: Path) -> None:
+    # Oracle (wazuh-logtest 4.14.6): <match>zzqq </match> fires on
+    # "test: zzqq yes" but not on "test: zzqq".
+    rule = _rule(
+        tmp_path,
+        '<rule id="99600" level="5"><match>zzqq </match><description>t</description></rule>',
+        99600,
+    )
+    assert _sel_terms(rule) == [[("full_log", ["zzqq "])]]
