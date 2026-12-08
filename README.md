@@ -151,10 +151,10 @@ The biggest remaining reasons:
 `decoder.name="sshd" AND full_log contains …`), and `<var>` references
 are expanded.
 
-Known semantic difference that labels cannot capture: Wazuh evaluates
-sibling rules in order and only the first match fires, while SIEM
-queries are independent. An event that Wazuh attributes to `5710` can
-also match the translated `5716`.
+Wazuh attributes each event to exactly one rule (the deepest matching
+child, the first matching sibling), while SIEM queries are independent:
+an event Wazuh attributes to `5760` also matches the translated `5716`.
+See `docs/validation-lab.md` for the measurements.
 
 ### Field mappings
 
@@ -191,6 +191,7 @@ ruletr list formats
 ## Where to go next
 
 - **Architecture & how to add a new format:** see `docs/architecture.md`.
+- **How translations are validated against a live Wazuh + Splunk:** see `docs/validation-lab.md`.
 - **IR schema reference:** see `docs/ir-schema.md`.
 - **Field-mapping library:** see `mappings/` (Wazuh → ECS, ECS → CIM, Wazuh → CIM).
 - **Run against real Wazuh rules:** `scripts/fetch_wazuh_rules.sh` (downloads into a gitignored folder — upstream is GPLv2 so not redistributed).
